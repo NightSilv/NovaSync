@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.0 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.0.1 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.0"
+#define APP_VER        "v1.0.1"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -98,6 +98,9 @@ enum { CX_USER = 1, CX_READ = 2, CX_WRITE = 3, CX_OPEN = 4 };
 /* ------------------------------------------------------------------ */
 /* Estado global                                                       */
 /* ------------------------------------------------------------------ */
+/* v1.0.1: medidas de velocidad para el log */
+static uint32_t g_dg_t, g_dg_send_ms, g_dg_poll0, g_dg_sends, g_dg_write_ms, g_dg_draw_ms, g_dg_draws, g_dg_net_ms;
+static uint64_t g_dg_b;
 static char     g_dir[256] = "/dev_hdd0/game/NOVA00001/USRDIR";   /* carpeta de la app (ruta logica) */
 static char     g_root[256] = "";          /* solo pruebas de PC: prefijo real de las rutas logicas */
 static FILE    *g_log;
@@ -2561,11 +2564,18 @@ static void sock_nonblock(int fd, int on)
 #endif
 }
 
+/* v1.0.1: buffers grandes ANTES de conectar/escuchar (la ventana TCP se negocia al conectar).
+   Si la consola rechaza un tamano se prueba uno menor; el log dice con cual se quedo. */
+static int g_buf_snd, g_buf_rcv;
 static void sock_bufs(int fd)
 {
-    int sz = 256 * 1024;                   /* si la consola no acepta este tamano, se queda con el suyo */
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    static const int sizes[] = { 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024 };
+    int i, v = 0;
+    socklen_t l;
+    for (i = 0; i < 5; i++) { v = sizes[i]; if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof v) == 0) break; }
+    for (i = 0; i < 5; i++) { v = sizes[i]; if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof v) == 0) break; }
+    l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, &l); g_buf_snd = v;
+    l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, &l); g_buf_rcv = v;
 }
 
 static int      g_conn_kind;
@@ -2579,6 +2589,7 @@ static int tcp_connect(uint32_t ip, int port, int timeout_ms)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     g_conn_kind = 0; g_conn_err = 0; g_conn_ms = 0;
     if (fd < 0) { g_conn_kind = 3; g_conn_err = errno; goto fail; }
+    sock_bufs(fd);
     sock_nonblock(fd, 1);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -2612,6 +2623,7 @@ static int tcp_listen(int port)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { logf_("escucha: socket() fallo (errno=%d)", errno); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sock_bufs(fd);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
@@ -3162,8 +3174,12 @@ static int net_flush(void)
         if (chunk > 16384) chunk = 16384;
         r = fd_wait(g_net, POLLOUT, 0);
         if (r < 0) { lose("ERROR DE RED AL ENVIAR"); break; }
-        if (r == 0) break;
-        n = (int)send(g_net, (const char *)g_tx + g_txh, chunk, 0);
+        if (r == 0) { g_dg_poll0++; break; }
+        {
+            uint32_t ts = now_ms();
+            n = (int)send(g_net, (const char *)g_tx + g_txh, chunk, 0);
+            g_dg_send_ms += now_ms() - ts; g_dg_sends++;
+        }
         if (n <= 0) { lose("SE CORTÓ LA CONEXIÓN"); break; }
         g_txh += (size_t)n;
         g_last_tx = now_ms();
@@ -3255,6 +3271,19 @@ static char     g_res_why[96];
 static int xfer_active(void) { return g_snd == 2 || g_snd == 3 || g_rcv == 2; }
 
 static void xfer_reset_speed(void) { g_xt0 = g_xspd_t = now_ms(); g_xspd_b = 0; g_xspeed = 0; }
+/* v1.0.1: medidas de velocidad para el log (cada 5 s durante una transferencia) */
+static void diag_tick(void)
+{
+    uint32_t t = now_ms(), dt = t - g_dg_t;
+    if (g_dg_t == 0) { g_dg_t = t; g_dg_b = g_xdone; return; }
+    if (dt < 5000) return;
+    logf_("vel: %u KB/s | send %u veces, %u ms bloqueado, sin hueco %u | escribir disco %u ms | red %u ms | dibujo %u veces %u ms | buf env=%d rec=%d",
+          (unsigned)((g_xdone - g_dg_b) * 1000 / dt / 1024), (unsigned)g_dg_sends, (unsigned)g_dg_send_ms, (unsigned)g_dg_poll0,
+          (unsigned)g_dg_write_ms, (unsigned)g_dg_net_ms, (unsigned)g_dg_draws, (unsigned)g_dg_draw_ms, g_buf_snd, g_buf_rcv);
+    g_dg_t = t; g_dg_b = g_xdone;
+    g_dg_send_ms = g_dg_poll0 = g_dg_sends = g_dg_write_ms = g_dg_draw_ms = g_dg_draws = g_dg_net_ms = 0;
+}
+
 static void xfer_speed_tick(void)
 {
     uint32_t t = now_ms(), dt = t - g_xspd_t;
@@ -3434,7 +3463,10 @@ static void receiver_fbegin(uint32_t idx, const uint8_t *pay, uint32_t len)
 static void receiver_data(const uint8_t *pay, uint32_t len)
 {
     if (!g_xfp) { receiver_cancel(CX_WRITE, "DATOS NO VÁLIDOS DEL OTRO LADO"); return; }
-    if (fwrite(pay, 1, len, g_xfp) != len) {
+    uint32_t tw = now_ms();
+    size_t wr = fwrite(pay, 1, len, g_xfp);
+    g_dg_write_ms += now_ms() - tw;
+    if (wr != len) {
         logf_("recibo: fwrite fallo (errno=%d)", errno);
         receiver_cancel(CX_WRITE, "ERROR AL ESCRIBIR (¿DISCO LLENO?)");
         return;
@@ -3574,7 +3606,8 @@ static void net_service(int budget_ms)
         if ((int)(t - g_last_tx) >= PING_MS && g_txt == g_txh) { tx_put(M_PING, 0, 0, 0, 0, NULL, 0); net_flush(); }
         if ((int)(t - g_last_rx) >= LOST_MS) lose("SIN RESPUESTA DE TU AMIGO (20 S)");
     }
-    if (xfer_active()) xfer_speed_tick();
+    g_dg_net_ms += now_ms() - t0;
+    if (xfer_active()) { xfer_speed_tick(); diag_tick(); } else g_dg_t = 0;
 }
 
 static void conn_start(int fd, uint32_t ip)
@@ -4371,7 +4404,7 @@ static int app_main(void)
         int busy;
         pump();
         if (g_lfd >= 0 && g_scr == SC_HOSTWAIT) poll_accept();
-        if (g_net >= 0) net_service(xfer_active() ? 30 : 2);
+        if (g_net >= 0) net_service(xfer_active() ? 100 : 2);   /* v1.0.1: mas tiempo para la red al transferir */
         if (g_net >= 0 && g_lost) {
             char why[96];
             int was = xfer_active();
@@ -4394,10 +4427,11 @@ static int app_main(void)
         handle(e);
         busy = xfer_active();
         t = now_ms();
-        if ((int)(t - last_draw) >= (busy ? 100 : 16)) {
+        if ((int)(t - last_draw) >= (busy ? 250 : 16)) {     /* v1.0.1: transfiriendo, dibuja 4 veces por segundo */
             draw();
             present();
             last_draw = t;
+            if (busy) { g_dg_draws++; g_dg_draw_ms += now_ms() - t; }
         } else if (!busy && g_net < 0) sleep_ms(2);
     }
     conn_close(1);
