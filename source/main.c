@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.0.1 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.0.2 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.0.1"
+#define APP_VER        "v1.0.2"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -98,7 +98,7 @@ enum { CX_USER = 1, CX_READ = 2, CX_WRITE = 3, CX_OPEN = 4 };
 /* ------------------------------------------------------------------ */
 /* Estado global                                                       */
 /* ------------------------------------------------------------------ */
-/* v1.0.1: medidas de velocidad para el log */
+/* v1.0.2: medidas de velocidad para el log */
 static uint32_t g_dg_t, g_dg_send_ms, g_dg_poll0, g_dg_sends, g_dg_write_ms, g_dg_draw_ms, g_dg_draws, g_dg_net_ms;
 static uint64_t g_dg_b;
 static char     g_dir[256] = "/dev_hdd0/game/NOVA00001/USRDIR";   /* carpeta de la app (ruta logica) */
@@ -2564,16 +2564,16 @@ static void sock_nonblock(int fd, int on)
 #endif
 }
 
-/* v1.0.1: buffers grandes ANTES de conectar/escuchar (la ventana TCP se negocia al conectar).
-   Si la consola rechaza un tamano se prueba uno menor; el log dice con cual se quedo. */
+/* v1.0.2: IGUAL QUE v1.0 (256 KB despues de conectar). La v1.0.1 pedia 512 KB antes de conectar y la PS3
+   se quedaba sin memoria de red (error 105 = sin buffers): se cortaba al enviar. Solo se agrega leer el
+   tamano que quedo, para el log. */
 static int g_buf_snd, g_buf_rcv;
 static void sock_bufs(int fd)
 {
-    static const int sizes[] = { 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024 };
-    int i, v = 0;
+    int sz = 256 * 1024, v = 0;
     socklen_t l;
-    for (i = 0; i < 5; i++) { v = sizes[i]; if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof v) == 0) break; }
-    for (i = 0; i < 5; i++) { v = sizes[i]; if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof v) == 0) break; }
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, &l); g_buf_snd = v;
     l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, &l); g_buf_rcv = v;
 }
@@ -2589,7 +2589,6 @@ static int tcp_connect(uint32_t ip, int port, int timeout_ms)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     g_conn_kind = 0; g_conn_err = 0; g_conn_ms = 0;
     if (fd < 0) { g_conn_kind = 3; g_conn_err = errno; goto fail; }
-    sock_bufs(fd);
     sock_nonblock(fd, 1);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -2623,7 +2622,6 @@ static int tcp_listen(int port)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { logf_("escucha: socket() fallo (errno=%d)", errno); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sock_bufs(fd);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
@@ -4404,7 +4402,7 @@ static int app_main(void)
         int busy;
         pump();
         if (g_lfd >= 0 && g_scr == SC_HOSTWAIT) poll_accept();
-        if (g_net >= 0) net_service(xfer_active() ? 100 : 2);   /* v1.0.1: mas tiempo para la red al transferir */
+        if (g_net >= 0) net_service(xfer_active() ? 30 : 2);
         if (g_net >= 0 && g_lost) {
             char why[96];
             int was = xfer_active();
@@ -4427,7 +4425,7 @@ static int app_main(void)
         handle(e);
         busy = xfer_active();
         t = now_ms();
-        if ((int)(t - last_draw) >= (busy ? 250 : 16)) {     /* v1.0.1: transfiriendo, dibuja 4 veces por segundo */
+        if ((int)(t - last_draw) >= (busy ? 100 : 16)) {
             draw();
             present();
             last_draw = t;
