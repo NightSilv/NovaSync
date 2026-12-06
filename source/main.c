@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.0.2 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.1 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.0.2"
+#define APP_VER        "v1.1"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -79,7 +79,8 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 #define LOST_MS        20000
 
 /* mensajes: [0]=tipo [1]=a [2..3]=b [4..7]=v1 [8..11]=v2 [12..15]=bytes de carga */
-enum { M_HELLO = 1, M_PING, M_OFFER, M_ANSWER, M_FBEGIN, M_DATA, M_FEND, M_FRESULT, M_CANCEL, M_DONE, M_BYE };
+enum { M_HELLO = 1, M_PING, M_OFFER, M_ANSWER, M_FBEGIN, M_DATA, M_FEND, M_FRESULT, M_CANCEL, M_DONE, M_BYE,
+       M_BULK, M_STREAM };   /* v1.1: M_BULK = mensaje numerado por una conexion de datos; M_STREAM = saludo de esa conexion */
 enum { ANS_REJECT = 0, ANS_ACCEPT = 1, ANS_BUSY = 2 };
 enum { FR_OK = 1, FR_BADCRC = 2, FR_WRITE = 3 };
 enum { CX_USER = 1, CX_READ = 2, CX_WRITE = 3, CX_OPEN = 4 };
@@ -101,12 +102,17 @@ enum { CX_USER = 1, CX_READ = 2, CX_WRITE = 3, CX_OPEN = 4 };
 /* v1.0.2: medidas de velocidad para el log */
 static uint32_t g_dg_t, g_dg_send_ms, g_dg_poll0, g_dg_sends, g_dg_write_ms, g_dg_draw_ms, g_dg_draws, g_dg_net_ms;
 static uint64_t g_dg_b;
+static uint32_t g_dg_again, g_dg_skew;      /* v1.1: sends que no cupieron y desorden maximo (en mensajes) */
 static char     g_dir[256] = "/dev_hdd0/game/NOVA00001/USRDIR";   /* carpeta de la app (ruta logica) */
 static char     g_root[256] = "";          /* solo pruebas de PC: prefijo real de las rutas logicas */
 static FILE    *g_log;
 static int      g_running = 1;
 static int      g_port = DEFAULT_PORT;
 static int      g_upnp_on = 1;
+/* v1.1 (se pueden cambiar en config.txt: streams=, netmem=, sockbuf=) */
+static int      g_streams_cfg = 4;         /* conexiones de datos extra (0 = solo la principal, como v1.0.2) */
+static int      g_netmem_kb = 4096;        /* memoria de red de la PS3 (la normal es 128 KB: ahi se atoraba) */
+static int      g_sockbuf_kb = 256;        /* buffer de cada socket */
 static char     g_cfg_public_ip[32];
 static char     g_last_code[16];
 
@@ -320,9 +326,13 @@ static void cfg_load(void)
         if (!strcmp(line, "port")) { int p = atoi(v); if (p > 0 && p < 65536) g_port = p; }
         else if (!strcmp(line, "upnp")) g_upnp_on = strcmp(v, "off") != 0;
         else if (!strcmp(line, "public_ip")) snprintf(g_cfg_public_ip, sizeof g_cfg_public_ip, "%s", v);
+        else if (!strcmp(line, "streams")) { int n = atoi(v); if (n >= 0 && n <= 8) g_streams_cfg = n; }
+        else if (!strcmp(line, "netmem")) { int n = atoi(v); if (n >= 128 && n <= 16384) g_netmem_kb = n; }
+        else if (!strcmp(line, "sockbuf")) { int n = atoi(v); if (n >= 16 && n <= 256) g_sockbuf_kb = n; }
     }
     fclose(f);
-    logf_("config.txt: puerto=%d upnp=%d public_ip=%s", g_port, g_upnp_on, g_cfg_public_ip);
+    logf_("config.txt: puerto=%d upnp=%d public_ip=%s streams=%d netmem=%d KB sockbuf=%d KB", g_port, g_upnp_on, g_cfg_public_ip,
+          g_streams_cfg, g_netmem_kb, g_sockbuf_kb);
 }
 
 static void code_load(void)
@@ -2417,7 +2427,44 @@ static void platform_init(void)
 static void net_ensure(void)
 {
     static int ready;
-    if (!ready) { logf_("iniciando red"); netInitialize(); ready = 1; logf_("red lista"); }
+    if (ready) return;
+    logf_("iniciando red");
+#ifdef NOVA_PS3
+    /* v1.1: netInitialize() de PSL1GHT le da a TODA la red solo 128 KB; los buffers de los sockets seguramente salen de ahi
+       (probable causa de que la v1.0.1 se quedara sin memoria y de que la v1.0 fuera a ~300 KB/s). Aqui se pide mas, bajando de tamano
+       si la consola no lo acepta, y al final 128 KB como antes. */
+    {
+        extern void *__netMemory;
+        static const int ladder[] = { 0, 2048, 1024, 512 };      /* 0 = lo pedido en config (netmem) */
+        s32 r = sysModuleLoad(SYSMODULE_NET);
+        int i, done = 0;
+        if (r < 0) logf_("red: sysModuleLoad(NET) = %d", (int)r);
+        for (i = 0; i < 4 && !done && !__netMemory; i++) {
+            int kb = ladder[i] ? ladder[i] : g_netmem_kb;
+            netInitParam p;
+            void *m;
+            if (i > 0 && kb >= g_netmem_kb) continue;
+            m = malloc((size_t)kb * 1024);
+            if (!m) { logf_("red: no hay memoria para %d KB", kb); continue; }
+            memset(&p, 0, sizeof p);
+            p.memory = (u32)((u64)m); p.memory_size = (u32)(kb * 1024); p.flags = 0;
+            r = netInitializeNetworkEx(&p);
+            if (r == 0) { __netMemory = m; done = 1; logf_("red: memoria de red %d KB", kb); }
+            else { free(m); logf_("red: la consola no acepto %d KB (error %d)", kb, (int)r); }
+        }
+        if (!__netMemory) {                                      /* como PSL1GHT: 128 KB */
+            void *m = malloc(0x20000);
+            netInitParam p;
+            memset(&p, 0, sizeof p);
+            p.memory = (u32)((u64)m); p.memory_size = 0x20000; p.flags = 0;
+            r = m ? netInitializeNetworkEx(&p) : -1;
+            if (r == 0) { __netMemory = m; logf_("red: memoria de red 128 KB (la normal)"); }
+            else { logf_("red: ERROR al iniciar la red (%d)", (int)r); if (m) free(m); }
+        }
+    }
+#endif
+    ready = 1;
+    logf_("red lista");
 }
 
 static padData *pad_read(void)
@@ -2570,7 +2617,7 @@ static void sock_nonblock(int fd, int on)
 static int g_buf_snd, g_buf_rcv;
 static void sock_bufs(int fd)
 {
-    int sz = 256 * 1024, v = 0;
+    int sz = g_sockbuf_kb * 1024, v = 0;
     socklen_t l;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
@@ -2627,7 +2674,7 @@ static int tcp_listen(int port)
     a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     rb = bind(fd, (struct sockaddr *)&a, sizeof a);
-    rl = rb < 0 ? -1 : listen(fd, 1);
+    rl = rb < 0 ? -1 : listen(fd, 8);       /* v1.1: 8 (las conexiones de datos llegan casi juntas) */
     logf_("escucha: puerto TCP %d  bind=%d listen=%d", port, rb, rl);
     if (rb < 0 || rl < 0) { closesocket(fd); return -1; }
     return fd;
@@ -3228,6 +3275,260 @@ static int net_read(void)
     return any;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* v1.1: conexiones de datos en paralelo                                */
+/* La PS3 deja pocos datos "en el aire" por conexion TCP; con 250 ms de latencia (Peru-Espana) eso da ~300 KB/s.   */
+/* El cliente abre N conexiones extra al host; el archivo se reparte en mensajes numerados (M_BULK) que van por     */
+/* ellas en turnos, y quien recibe los junta en orden (anillo de reorden) antes de escribirlos. FBEGIN/DATA/FEND/  */
+/* DONE viajan todos por ahi, asi que el orden de siempre se conserva. Si no hay conexiones extra, todo va por la  */
+/* principal igual que en v1.0.2.                                                                                 */
+/* ------------------------------------------------------------------ */
+#define BS_MAX   8
+#define BITEM    (HDR + HDR + CHUNK)              /* mensaje M_BULK completo con un DATA de 64 KB */
+#define BTXCAP   (2 * BITEM + 4096)
+#define BRXCAP   (2 * BITEM)
+#define RING     128                               /* potencia de 2 */
+#define BS_PING_MS 10000
+
+typedef struct {
+    int      used, ident, fd;
+    uint8_t  tx[BTXCAP];
+    size_t   th, tt;
+    uint8_t  rx[BRXCAP];
+    size_t   rh, rt;
+    uint32_t last_tx;
+} BStream;
+
+static BStream  g_bs[BS_MAX];
+static uint32_t g_bseq, g_bnext;                   /* siguiente numero a enviar / siguiente a entregar */
+static uint8_t *g_ring;                            /* RING mensajes de (HDR + CHUNK) bytes */
+static uint8_t  g_rused[RING];
+static int      g_xbulk;                           /* este envio va por las conexiones de datos */
+static int      g_bs_want;                         /* cliente: hay que abrir las conexiones de datos */
+
+static int bs_again(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOBUFS || errno == EINPROGRESS; }
+
+static int bs_ready(BStream **out)
+{
+    int i, n = 0;
+    for (i = 0; i < BS_MAX; i++) if (g_bs[i].used && g_bs[i].ident) out[n++] = &g_bs[i];
+    return n;
+}
+
+static BStream *bs_add(int fd, int ident)
+{
+    int i;
+    for (i = 0; i < BS_MAX; i++) if (!g_bs[i].used) break;
+    if (i == BS_MAX) return NULL;
+    g_bs[i].used = 1; g_bs[i].ident = ident; g_bs[i].fd = fd;
+    g_bs[i].th = g_bs[i].tt = g_bs[i].rh = g_bs[i].rt = 0;
+    g_bs[i].last_tx = now_ms();
+    return &g_bs[i];
+}
+
+static void bs_close_all(void)
+{
+    int i;
+    for (i = 0; i < BS_MAX; i++) if (g_bs[i].used) { closesocket(g_bs[i].fd); g_bs[i].used = 0; g_bs[i].ident = 0; g_bs[i].fd = -1; }
+    g_bseq = g_bnext = 0;
+    memset(g_rused, 0, sizeof g_rused);
+    g_xbulk = 0; g_bs_want = 0;
+}
+
+static int bulk_ring_ok(void)
+{
+    if (!g_ring) {
+        g_ring = (uint8_t *)malloc((size_t)RING * (HDR + CHUNK));
+        if (!g_ring) { logf_("AVISO: sin memoria para el anillo de reorden; sigo con una sola conexion"); return 0; }
+    }
+    return 1;
+}
+
+/* hay lugar en TODAS las conexiones para un mensaje completo? (esto es lo que mantiene el desorden acotado) */
+static int bulk_room_ok(void)
+{
+    BStream *r[BS_MAX];
+    int i, n = bs_ready(r);
+    if (n == 0) return 0;
+    for (i = 0; i < n; i++) if (BTXCAP - (r[i]->tt - r[i]->th) < BITEM + 256) return 0;
+    return 1;
+}
+
+static int bulk_put(int type, int a, int b, uint32_t v1, uint32_t v2, const void *pay, size_t len)
+{
+    BStream *r[BS_MAX], *s;
+    uint8_t *h, *in;
+    int n = bs_ready(r);
+    size_t need = HDR + HDR + len;
+    if (g_lost || n == 0) return 0;
+    s = r[g_bseq % (uint32_t)n];
+    if (s->tt + need > BTXCAP) { memmove(s->tx, s->tx + s->th, s->tt - s->th); s->tt -= s->th; s->th = 0; }
+    if (s->tt + need > BTXCAP) { lose("COLA INTERNA LLENA"); return 0; }
+    h = s->tx + s->tt;
+    h[0] = M_BULK; h[1] = 0; put16(h + 2, 0); put32(h + 4, g_bseq); put32(h + 8, 0); put32(h + 12, (uint32_t)(HDR + len));
+    in = h + HDR;
+    in[0] = (uint8_t)type; in[1] = (uint8_t)a; put16(in + 2, (uint32_t)b); put32(in + 4, v1); put32(in + 8, v2); put32(in + 12, (uint32_t)len);
+    if (len) memcpy(in + HDR, pay, len);
+    s->tt += need;
+    g_bseq++;
+    return 1;
+}
+
+/* el archivo sale por las conexiones de datos o por la principal */
+static int xput(int type, int a, int b, uint32_t v1, uint32_t v2, const void *pay, size_t len)
+{
+    return g_xbulk ? bulk_put(type, a, b, v1, v2, pay, len) : tx_put(type, a, b, v1, v2, pay, len);
+}
+
+static int xroom(void)
+{
+    return g_xbulk ? bulk_room_ok() : tx_room() >= HDR + CHUNK + HDR + 16;
+}
+
+static int bs_flush(BStream *s)
+{
+    int any = 0, loops = 0;
+    while (s->tt > s->th && !g_lost && loops++ < 16) {
+        size_t chunk = s->tt - s->th;
+        int n;
+        if (chunk > 32768) chunk = 32768;
+#ifdef NOVA_HOST
+        if (getenv("NOVA_BSJITTER")) {          /* prueba: conexiones desparejas para forzar el desorden */
+            int k = (int)(s - g_bs);
+            if (k % 2 == 1 && (rand() & 3) != 0) break;
+            if (k == 2 && chunk > 3000) chunk = 3000;
+        }
+#endif
+        n = (int)send(s->fd, (const char *)s->tx + s->th, chunk, 0);
+        if (n < 0) {
+            if (bs_again()) { g_dg_again++; break; }
+            logf_("conexion extra: send errno=%d", errno);
+            lose("ERROR EN UNA CONEXIÓN DE DATOS");
+            break;
+        }
+        if (n == 0) break;
+        s->th += (size_t)n;
+        s->last_tx = now_ms();
+        any = 1;
+    }
+    if (s->th == s->tt) s->th = s->tt = 0;
+    return any;
+}
+
+static int bulk_flush(void)
+{
+    int i, any = 0;
+    for (i = 0; i < BS_MAX && !g_lost; i++) {
+        BStream *s = &g_bs[i];
+        if (!s->used) continue;
+        if (s->ident && s->tt == s->th && (int)(now_ms() - s->last_tx) >= BS_PING_MS) {     /* que el router no olvide la conexion */
+            uint8_t *h = s->tx + s->tt;
+            h[0] = M_PING; h[1] = 0; put16(h + 2, 0); put32(h + 4, 0); put32(h + 8, 0); put32(h + 12, 0);
+            s->tt += HDR;
+        }
+        any |= bs_flush(s);
+    }
+    return any;
+}
+
+/* un mensaje M_BULK completo: se guarda por su numero y se entregan todos los que ya estan en orden */
+static void bulk_deliver(uint32_t seq, const uint8_t *inner, uint32_t ilen)
+{
+    uint32_t d = seq - g_bnext;
+    uint8_t *slot;
+    if (ilen < HDR || ilen > HDR + CHUNK || get32(inner + 12) != ilen - HDR) { lose("DATOS NO VÁLIDOS (CONEXIÓN DE DATOS)"); return; }
+    if (d >= RING || g_rused[seq & (RING - 1)]) { logf_("conexion extra: desorden fuera de rango (seq=%u esperado=%u)", (unsigned)seq, (unsigned)g_bnext); lose("DATOS FUERA DE ORDEN"); return; }
+    if (!g_ring) { lose("SIN MEMORIA PARA LAS CONEXIONES DE DATOS"); return; }
+    if (d > g_dg_skew) g_dg_skew = d;
+    slot = g_ring + (size_t)(seq & (RING - 1)) * (HDR + CHUNK);
+    memcpy(slot, inner, ilen);
+    g_rused[seq & (RING - 1)] = 1;
+    while (g_rused[g_bnext & (RING - 1)] && !g_lost && g_net >= 0) {
+        uint8_t *m = g_ring + (size_t)(g_bnext & (RING - 1)) * (HDR + CHUNK);
+        g_rused[g_bnext & (RING - 1)] = 0;
+        g_bnext++;
+        on_msg(m, m + HDR, get32(m + 12));
+    }
+}
+
+static int bs_read(BStream *s)
+{
+    int any = 0, loops = 0;
+    while (!g_lost && loops++ < 8) {
+        int n;
+        if (s->rt == BRXCAP) {
+            if (s->rh == 0) { lose("MENSAJE DEMASIADO GRANDE (CONEXIÓN DE DATOS)"); break; }
+            memmove(s->rx, s->rx + s->rh, s->rt - s->rh);
+            s->rt -= s->rh; s->rh = 0;
+        }
+        n = (int)recv(s->fd, (char *)s->rx + s->rt, BRXCAP - s->rt, 0);
+        if (n < 0) {
+            if (bs_again()) break;
+            logf_("conexion extra: recv errno=%d", errno);
+            lose("ERROR EN UNA CONEXIÓN DE DATOS");
+            break;
+        }
+        if (n == 0) { lose("TU AMIGO CERRÓ UNA CONEXIÓN DE DATOS"); break; }
+        s->rt += (size_t)n;
+        g_last_rx = now_ms();
+        any = 1;
+        for (;;) {
+            const uint8_t *h = s->rx + s->rh;
+            uint32_t len;
+            if (s->rt - s->rh < HDR) break;
+            len = get32(h + 12);
+            if (len > BITEM - HDR) { lose("DATOS NO VÁLIDOS (CONEXIÓN DE DATOS)"); break; }
+            if (s->rt - s->rh < HDR + len) {
+                if (s->rh > 0 && BRXCAP - s->rt < HDR + len) {
+                    memmove(s->rx, s->rx + s->rh, s->rt - s->rh);
+                    s->rt -= s->rh; s->rh = 0;
+                }
+                break;
+            }
+            if (h[0] == M_BULK && s->ident) bulk_deliver(get32(h + 4), h + HDR, len);
+            else if (h[0] == M_STREAM && !s->ident) {
+                if (get32(h + 4) != PROTO_MAGIC) { lose("ESO NO ES NOVASYNC (CONEXIÓN DE DATOS)"); break; }
+                s->ident = 1;
+                logf_("conexion de datos %u lista", (unsigned)get32(h + 8));
+            } else if (h[0] == M_PING) { /* nada */ }
+            else { lose("DATOS NO VÁLIDOS (CONEXIÓN DE DATOS)"); break; }
+            if (g_lost || g_net < 0) break;
+            s->rh += HDR + len;
+        }
+        if (s->rh == s->rt) s->rh = s->rt = 0;
+    }
+    return any;
+}
+
+static int bulk_read(void)
+{
+    int i, any = 0;
+    for (i = 0; i < BS_MAX && !g_lost && g_net >= 0; i++) if (g_bs[i].used) any |= bs_read(&g_bs[i]);
+    return any;
+}
+
+/* host: acepta las conexiones de datos del cliente (el socket de escucha sigue abierto despues del saludo) */
+static void bulk_accept(void)
+{
+    int guard = 0;
+    while (g_is_host && g_lfd >= 0 && g_net >= 0 && guard++ < 8 && fd_wait(g_lfd, POLLIN, 0) > 0) {
+        struct sockaddr_in pa;
+        socklen_t pl = sizeof pa;
+        int c, one = 1;
+        BStream *s;
+        memset(&pa, 0, sizeof pa);
+        c = accept(g_lfd, (struct sockaddr *)&pa, &pl);
+        if (c < 0) { logf_("accept (datos) fallo (errno=%d)", errno); break; }
+        if (ntohl(pa.sin_addr.s_addr) != g_peer_ip) { logf_("conexion extra de otra IP: la cierro"); closesocket(c); continue; }
+        if (!bulk_ring_ok() || !(s = bs_add(c, 0))) { closesocket(c); continue; }
+        sock_bufs(c);
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        sock_nonblock(c, 1);
+        (void)s;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Transferencia                                                        */
 /* ------------------------------------------------------------------ */
@@ -3275,11 +3576,16 @@ static void diag_tick(void)
     uint32_t t = now_ms(), dt = t - g_dg_t;
     if (g_dg_t == 0) { g_dg_t = t; g_dg_b = g_xdone; return; }
     if (dt < 5000) return;
-    logf_("vel: %u KB/s | send %u veces, %u ms bloqueado, sin hueco %u | escribir disco %u ms | red %u ms | dibujo %u veces %u ms | buf env=%d rec=%d",
-          (unsigned)((g_xdone - g_dg_b) * 1000 / dt / 1024), (unsigned)g_dg_sends, (unsigned)g_dg_send_ms, (unsigned)g_dg_poll0,
-          (unsigned)g_dg_write_ms, (unsigned)g_dg_net_ms, (unsigned)g_dg_draws, (unsigned)g_dg_draw_ms, g_buf_snd, g_buf_rcv);
+    {
+        BStream *rr[BS_MAX];
+        logf_("vel: %u KB/s | send %u veces, %u ms bloqueado, sin hueco %u | escribir disco %u ms | red %u ms | dibujo %u veces %u ms | buf env=%d rec=%d | datos=%d sin-cupo=%u desorden-max=%u",
+              (unsigned)((g_xdone - g_dg_b) * 1000 / dt / 1024), (unsigned)g_dg_sends, (unsigned)g_dg_send_ms, (unsigned)g_dg_poll0,
+              (unsigned)g_dg_write_ms, (unsigned)g_dg_net_ms, (unsigned)g_dg_draws, (unsigned)g_dg_draw_ms, g_buf_snd, g_buf_rcv,
+              bs_ready(rr), (unsigned)g_dg_again, (unsigned)g_dg_skew);
+    }
     g_dg_t = t; g_dg_b = g_xdone;
     g_dg_send_ms = g_dg_poll0 = g_dg_sends = g_dg_write_ms = g_dg_draw_ms = g_dg_draws = g_dg_net_ms = 0;
+    g_dg_again = g_dg_skew = 0;
 }
 
 static void xfer_speed_tick(void)
@@ -3355,13 +3661,13 @@ static void sender_cancel(int why_code, const char *why)
 /* llena la cola de envio con el archivo actual */
 static void sender_fill(void)
 {
-    while (g_snd == 2 && !g_lost && tx_room() >= HDR + CHUNK + HDR + 16) {
+    while (g_snd == 2 && !g_lost && xroom()) {
         size_t n;
         if (!g_xfp) {
             uint8_t p8[8];
             while (g_xidx < g_xn && g_xf[g_xidx].skip) g_xidx++;
             if (g_xidx >= g_xn) {
-                tx_put(M_DONE, 0, 0, g_offer_id, 0, NULL, 0);
+                xput(M_DONE, 0, 0, g_offer_id, 0, NULL, 0);
                 g_snd = 3;
                 logf_("envio: todos los archivos en camino, esperando la confirmacion");
                 return;
@@ -3370,7 +3676,7 @@ static void sender_fill(void)
             if (!g_xfp) { logf_("envio: no pude abrir %s (errno=%d)", g_xf[g_xidx].path, errno); sender_cancel(CX_READ, "NO PUDE LEER UN ARCHIVO"); return; }
             g_xcrc = 0xFFFFFFFFu; g_xfile_done = 0;
             put64(p8, g_xf[g_xidx].size);
-            tx_put(M_FBEGIN, 0, 0, (uint32_t)g_xidx, g_offer_id, p8, 8);
+            xput(M_FBEGIN, 0, 0, (uint32_t)g_xidx, g_offer_id, p8, 8);
             logf_("envio: empieza %s (%llu bytes)", g_xf[g_xidx].name, (unsigned long long)g_xf[g_xidx].size);
         }
         n = fread(g_iobuf, 1, CHUNK, g_xfp);
@@ -3380,7 +3686,7 @@ static void sender_fill(void)
             if (getenv("NOVA_CORRUPT") && g_xidx == atoi(getenv("NOVA_CORRUPT")) && g_xfile_done == 0) g_iobuf[0] ^= 0x55;   /* prueba: dano en el camino */
             if (getenv("NOVA_SLOW")) sleep_ms(atoi(getenv("NOVA_SLOW")));
 #endif
-            tx_put(M_DATA, 0, 0, g_offer_id, 0, g_iobuf, n);
+            xput(M_DATA, 0, 0, g_offer_id, 0, g_iobuf, n);
             g_xfile_done += n; g_xdone += n;
         }
         if (n < CHUNK) {
@@ -3388,7 +3694,7 @@ static void sender_fill(void)
             if (ferror(g_xfp)) { logf_("envio: error leyendo %s", g_xf[g_xidx].path); sender_cancel(CX_READ, "ERROR LEYENDO UN ARCHIVO (¿SE QUITÓ EL USB?)"); return; }
             fclose(g_xfp); g_xfp = NULL;
             put32(p12, ~g_xcrc); put64(p12 + 4, g_xfile_done);
-            tx_put(M_FEND, 0, 0, (uint32_t)g_xidx, g_offer_id, p12, 12);
+            xput(M_FEND, 0, 0, (uint32_t)g_xidx, g_offer_id, p12, 12);
             logf_("envio: fin de %s crc=%08x bytes=%llu", g_xf[g_xidx].name, (unsigned)~g_xcrc, (unsigned long long)g_xfile_done);
             g_xidx++;
         }
@@ -3518,7 +3824,7 @@ static void on_msg(const uint8_t *h, const uint8_t *pay, uint32_t len)
     case M_HELLO:
         if (v1 != PROTO_MAGIC) { lose("ESO NO ES NOVASYNC"); return; }
         if (v2 != PROTO_VER) { lose("VERSIONES DISTINTAS DE NOVASYNC"); return; }
-        if (!g_peer_ok) { g_peer_ok = 1; logf_("saludo OK: conectado"); }
+        if (!g_peer_ok) { g_peer_ok = 1; logf_("saludo OK: conectado"); if (!g_is_host && g_streams_cfg > 0) g_bs_want = 1; }
         break;
     case M_PING:
         break;
@@ -3537,6 +3843,13 @@ static void on_msg(const uint8_t *h, const uint8_t *pay, uint32_t len)
             for (i = 0; i < g_xn; i++) { g_xf[i].skip = pay[i] ? 1 : 0; if (!g_xf[i].skip) g_xtotal += g_xf[i].size; }
             g_xidx = 0; g_xdone = 0; g_xfp = NULL;
             xfer_reset_speed();
+            {
+                BStream *rr[BS_MAX];
+                int nb = bs_ready(rr);
+                g_xbulk = nb > 0;
+                logf_("envio: voy por %s", g_xbulk ? "las conexiones de datos" : "la conexion principal");
+                if (g_xbulk) logf_("envio: %d conexiones de datos", nb);
+            }
             g_snd = 2;
             g_scr_req = SC_XFER;
             logf_("oferta aceptada: %llu bytes a copiar", (unsigned long long)g_xtotal);
@@ -3594,7 +3907,10 @@ static void net_service(int budget_ms)
         int prog = 0;
         if (g_snd == 2) sender_fill();
         prog |= net_flush();
+        prog |= bulk_flush();
         prog |= net_read();
+        prog |= bulk_read();
+        bulk_accept();
         if (g_lost || g_net < 0) break;
         if ((int)(now_ms() - t0) >= budget_ms) break;
         if (!prog) sleep_ms(1);
@@ -3616,6 +3932,7 @@ static void conn_start(int fd, uint32_t ip)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     g_peer_ip = ip; g_peer_ok = 0; g_lost = 0; g_lost_why[0] = 0;
     g_txh = g_txt = g_rxh = g_rxt = 0;
+    bs_close_all();
     g_snd = g_rcv = 0;
     g_last_rx = g_last_tx = g_hello_t = now_ms();
     tx_put(M_HELLO, g_is_host, 0, PROTO_MAGIC, PROTO_VER, NULL, 0);
@@ -3631,6 +3948,7 @@ static void conn_close(int say_bye)
         closesocket(g_net);
         g_net = -1;
     }
+    bs_close_all();
     if (g_lfd >= 0) { closesocket(g_lfd); g_lfd = -1; }
     xfer_close_file(g_rcv == 2);
     g_snd = g_rcv = 0;
@@ -4093,11 +4411,36 @@ static void poll_accept(void)
         memset(&pa, 0, sizeof pa);
         c = accept(g_lfd, (struct sockaddr *)&pa, &pl);
         if (c >= 0) {
-            closesocket(g_lfd); g_lfd = -1;
+            if (g_streams_cfg <= 0) { closesocket(g_lfd); g_lfd = -1; }     /* v1.1: con conexiones de datos el socket de escucha sigue abierto */
             conn_start(c, ntohl(pa.sin_addr.s_addr));
             go(SC_HELLO);
         } else logf_("accept fallo (errno=%d)", errno);
     }
+}
+
+/* v1.1, cliente: abre las conexiones de datos hacia el host (una tras otra; si una falla, se sigue con las que hay) */
+static void bulk_connect_all(void)
+{
+    int i, ok = 0;
+    if (g_is_host || g_streams_cfg <= 0 || g_net < 0 || !bulk_ring_ok()) return;
+    draw_busy("PREPARANDO CONEXIONES...", "Solo la primera vez");
+    for (i = 0; i < g_streams_cfg && i < BS_MAX; i++) {
+        int fd = tcp_connect(g_peer_ip, g_port, 4000), one = 1;
+        BStream *s;
+        uint8_t *h;
+        if (fd < 0) { logf_("conexiones de datos: la %d fallo; sigo con %d", i + 1, ok); break; }
+        sock_bufs(fd);
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        sock_nonblock(fd, 1);
+        s = bs_add(fd, 1);
+        if (!s) { closesocket(fd); break; }
+        h = s->tx;
+        h[0] = M_STREAM; h[1] = 0; put16(h + 2, 0); put32(h + 4, PROTO_MAGIC); put32(h + 8, (uint32_t)i); put32(h + 12, 0);
+        s->tt = HDR;
+        bs_flush(s);
+        ok++;
+    }
+    logf_("conexiones de datos: %d listas (de %d pedidas)", ok, g_streams_cfg);
 }
 
 static void enter_code_screen(void)
@@ -4403,6 +4746,7 @@ static int app_main(void)
         pump();
         if (g_lfd >= 0 && g_scr == SC_HOSTWAIT) poll_accept();
         if (g_net >= 0) net_service(xfer_active() ? 30 : 2);
+        if (g_bs_want && g_net >= 0 && !g_lost) { g_bs_want = 0; bulk_connect_all(); }
         if (g_net >= 0 && g_lost) {
             char why[96];
             int was = xfer_active();
