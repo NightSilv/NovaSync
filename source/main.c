@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.1 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.2 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.1"
+#define APP_VER        "v1.2"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -111,8 +111,8 @@ static int      g_port = DEFAULT_PORT;
 static int      g_upnp_on = 1;
 /* v1.1 (se pueden cambiar en config.txt: streams=, netmem=, sockbuf=) */
 static int      g_streams_cfg = 4;         /* conexiones de datos extra (0 = solo la principal, como v1.0.2) */
-static int      g_netmem_kb = 4096;        /* memoria de red de la PS3 (la normal es 128 KB: ahi se atoraba) */
-static int      g_sockbuf_kb = 256;        /* buffer de cada socket */
+static int      g_netmem_kb = 8192;        /* memoria de red de la PS3 (la normal es 128 KB: ahi se atoraba) */
+static int      g_sockbuf_kb = 128;        /* buffer de cada socket */
 static char     g_cfg_public_ip[32];
 static char     g_last_code[16];
 
@@ -2615,15 +2615,19 @@ static void sock_nonblock(int fd, int on)
    se quedaba sin memoria de red (error 105 = sin buffers): se cortaba al enviar. Solo se agrega leer el
    tamano que quedo, para el log. */
 static int g_buf_snd, g_buf_rcv;
-static void sock_bufs(int fd)
+static void sock_bufs_kb(int fd, int kb)
 {
-    int sz = g_sockbuf_kb * 1024, v = 0;
+    int sz = kb * 1024, v = 0;
     socklen_t l;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, &l); g_buf_snd = v;
     l = sizeof v; v = 0; getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, &l); g_buf_rcv = v;
 }
+static void sock_bufs(int fd) { sock_bufs_kb(fd, g_sockbuf_kb); }
+/* v1.2: los buffers se piden ANTES de conectar/escuchar (el tamano de la ventana TCP se anuncia en el primer paquete; con los buffers
+   puestos despues la ventana se quedaba en 64 KB: 64 KB / 189 ms = ~340 KB/s). Y moderados: 5 sockets x 256 KB agotaban la memoria de red. */
+static int g_pre_kb;                      /* si > 0, tcp_connect pide ese buffer antes de conectar */
 
 static int      g_conn_kind;
 static int      g_conn_err;
@@ -2636,6 +2640,7 @@ static int tcp_connect(uint32_t ip, int port, int timeout_ms)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     g_conn_kind = 0; g_conn_err = 0; g_conn_ms = 0;
     if (fd < 0) { g_conn_kind = 3; g_conn_err = errno; goto fail; }
+    if (g_pre_kb > 0) sock_bufs_kb(fd, g_pre_kb);
     sock_nonblock(fd, 1);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -2669,6 +2674,8 @@ static int tcp_listen(int port)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { logf_("escucha: socket() fallo (errno=%d)", errno); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sock_bufs_kb(fd, g_sockbuf_kb);          /* v1.2: antes de listen(): los sockets aceptados lo heredan */
+    logf_("escucha: buffer snd=%d rcv=%d", g_buf_snd, g_buf_rcv);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
@@ -3218,7 +3225,7 @@ static int net_flush(void)
         int r, n;
         if (chunk > 16384) chunk = 16384;
         r = fd_wait(g_net, POLLOUT, 0);
-        if (r < 0) { lose("ERROR DE RED AL ENVIAR"); break; }
+        if (r < 0) { logf_("principal: poll(envio) errno=%d", errno); lose("ERROR DE RED AL ENVIAR"); break; }
         if (r == 0) { g_dg_poll0++; break; }
         {
             uint32_t ts = now_ms();
@@ -3242,7 +3249,7 @@ static int net_read(void)
     int any = 0, loops = 0;
     while (!g_lost && loops++ < 32) {
         int r = fd_wait(g_net, POLLIN, 0), n;
-        if (r < 0) { lose("ERROR DE RED AL RECIBIR"); break; }
+        if (r < 0) { logf_("principal: poll(recibo) errno=%d", errno); lose("ERROR DE RED AL RECIBIR"); break; }
         if (r == 0) break;
         if (g_rxt == RXCAP) {
             if (g_rxh == 0) { lose("MENSAJE DEMASIADO GRANDE"); break; }
@@ -3523,6 +3530,7 @@ static void bulk_accept(void)
         if (ntohl(pa.sin_addr.s_addr) != g_peer_ip) { logf_("conexion extra de otra IP: la cierro"); closesocket(c); continue; }
         if (!bulk_ring_ok() || !(s = bs_add(c, 0))) { closesocket(c); continue; }
         sock_bufs(c);
+        logf_("conexion de datos aceptada: buffer snd=%d rcv=%d", g_buf_snd, g_buf_rcv);
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         sock_nonblock(c, 1);
         (void)s;
@@ -4425,11 +4433,13 @@ static void bulk_connect_all(void)
     if (g_is_host || g_streams_cfg <= 0 || g_net < 0 || !bulk_ring_ok()) return;
     draw_busy("PREPARANDO CONEXIONES...", "Solo la primera vez");
     for (i = 0; i < g_streams_cfg && i < BS_MAX; i++) {
-        int fd = tcp_connect(g_peer_ip, g_port, 4000), one = 1;
+        int fd, one = 1;
         BStream *s;
         uint8_t *h;
+        g_pre_kb = g_sockbuf_kb; fd = tcp_connect(g_peer_ip, g_port, 4000); g_pre_kb = 0;
         if (fd < 0) { logf_("conexiones de datos: la %d fallo; sigo con %d", i + 1, ok); break; }
         sock_bufs(fd);
+        logf_("conexion de datos %d: buffer snd=%d rcv=%d", i + 1, g_buf_snd, g_buf_rcv);
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         sock_nonblock(fd, 1);
         s = bs_add(fd, 1);
@@ -4465,7 +4475,9 @@ static void do_connect(void)
     g_is_host = 0;
     snprintf(l2, sizeof l2, "%u.%u.%u.%u : %d", IP4(ip), g_port);
     draw_busy("CONECTANDO...", l2);
+    g_pre_kb = g_sockbuf_kb;
     fd = tcp_connect(ip, g_port, 10000);
+    g_pre_kb = 0;
     if (fd < 0) {
         show_msg(g_conn_kind == 1 ? "SIN RESPUESTA DE TU AMIGO (10 S)" : "TU AMIGO NO ACEPTÓ LA CONEXIÓN",
                  "¿Creó la sala? ¿El código es el de hoy?", HC_RED, SC_CODE);
