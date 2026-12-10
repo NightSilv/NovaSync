@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.2 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.4 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.2"
+#define APP_VER        "v1.4"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -110,9 +110,10 @@ static int      g_running = 1;
 static int      g_port = DEFAULT_PORT;
 static int      g_upnp_on = 1;
 /* v1.1 (se pueden cambiar en config.txt: streams=, netmem=, sockbuf=) */
-static int      g_streams_cfg = 4;         /* conexiones de datos extra (0 = solo la principal, como v1.0.2) */
+static int      g_streams_cfg = 2;         /* conexiones de datos extra (0 = solo la principal, como v1.0.2) */
 static int      g_netmem_kb = 8192;        /* memoria de red de la PS3 (la normal es 128 KB: ahi se atoraba) */
-static int      g_sockbuf_kb = 128;        /* buffer de cada socket */
+static int      g_streams_live;            /* v1.4: ya hay conexiones de datos abiertas en esta sesion */
+static int      g_sockbuf_kb = 256;        /* buffer de cada socket (v1.3: 256 KB; con 128 KB el tope era ~670 KB/s por el RTT de ~190 ms) */
 static char     g_cfg_public_ip[32];
 static char     g_last_code[16];
 
@@ -316,7 +317,12 @@ static void cfg_load(void)
     FILE *f;
     snprintf(path, sizeof path, "%s/config.txt", g_dir);
     f = lfopen(path, "r");
-    if (!f) return;
+    if (!f) {
+        snprintf(path, sizeof path, "%s/nova_safe.txt", g_dir);
+        f = lfopen(path, "r");
+        if (f) { fclose(f); g_streams_cfg = 0; logf_("MODO SEGURO: nova_safe.txt existe -> una sola conexion"); }
+        return;
+    }
     while (fgets(line, sizeof line, f)) {
         char *v = strchr(line, '='), *e;
         if (line[0] == '#' || !v) continue;
@@ -326,11 +332,15 @@ static void cfg_load(void)
         if (!strcmp(line, "port")) { int p = atoi(v); if (p > 0 && p < 65536) g_port = p; }
         else if (!strcmp(line, "upnp")) g_upnp_on = strcmp(v, "off") != 0;
         else if (!strcmp(line, "public_ip")) snprintf(g_cfg_public_ip, sizeof g_cfg_public_ip, "%s", v);
-        else if (!strcmp(line, "streams")) { int n = atoi(v); if (n >= 0 && n <= 8) g_streams_cfg = n; }
+        else if (!strcmp(line, "streams")) { /* v1.3: se ignora (el config.txt viejo traia streams=0) */ }
         else if (!strcmp(line, "netmem")) { int n = atoi(v); if (n >= 128 && n <= 16384) g_netmem_kb = n; }
-        else if (!strcmp(line, "sockbuf")) { int n = atoi(v); if (n >= 16 && n <= 256) g_sockbuf_kb = n; }
+        else if (!strcmp(line, "sockbuf")) { /* v1.3: se ignora (el config.txt viejo traia sockbuf=128) */ }
     }
     fclose(f);
+    /* v1.4: si una sesion anterior con conexiones de datos se cayo por error de red, queda nova_safe.txt y se usa una sola conexion */
+    snprintf(path, sizeof path, "%s/nova_safe.txt", g_dir);
+    f = lfopen(path, "r");
+    if (f) { fclose(f); g_streams_cfg = 0; logf_("MODO SEGURO: nova_safe.txt existe -> una sola conexion (borra ese archivo para volver a usar 2 conexiones de datos)"); }
     logf_("config.txt: puerto=%d upnp=%d public_ip=%s streams=%d netmem=%d KB sockbuf=%d KB", g_port, g_upnp_on, g_cfg_public_ip,
           g_streams_cfg, g_netmem_kb, g_sockbuf_kb);
 }
@@ -3194,7 +3204,17 @@ static char     g_lost_why[96];
 
 static void lose(const char *why)
 {
-    if (!g_lost) { g_lost = 1; snprintf(g_lost_why, sizeof g_lost_why, "%s", why); logf_("conexion: %s", why); }
+    if (!g_lost) {
+        g_lost = 1; snprintf(g_lost_why, sizeof g_lost_why, "%s", why); logf_("conexion: %s", why);
+        /* v1.4: caida por error de red con conexiones de datos abiertas -> la proxima vez arranca en modo seguro (una conexion) */
+        if (g_streams_live && (!strncmp(why, "ERROR DE RED", 12) || !strncmp(why, "ERROR EN UNA CONEXI", 19) || !strncmp(why, "SE CORT", 7))) {
+            char sp[400];
+            FILE *sf;
+            snprintf(sp, sizeof sp, "%s/nova_safe.txt", g_dir);
+            sf = lfopen(sp, "w");
+            if (sf) { fputs("caida con conexiones de datos; borra este archivo para volver a usarlas\n", sf); fclose(sf); logf_("MODO SEGURO: la proxima vez se usa una sola conexion"); }
+        }
+    }
 }
 
 static size_t tx_room(void) { return TXCAP - (g_txt - g_txh); }
@@ -3328,7 +3348,7 @@ static BStream *bs_add(int fd, int ident)
     int i;
     for (i = 0; i < BS_MAX; i++) if (!g_bs[i].used) break;
     if (i == BS_MAX) return NULL;
-    g_bs[i].used = 1; g_bs[i].ident = ident; g_bs[i].fd = fd;
+    g_bs[i].used = 1; g_bs[i].ident = ident; g_bs[i].fd = fd; g_streams_live = 1;
     g_bs[i].th = g_bs[i].tt = g_bs[i].rh = g_bs[i].rt = 0;
     g_bs[i].last_tx = now_ms();
     return &g_bs[i];
@@ -3340,7 +3360,7 @@ static void bs_close_all(void)
     for (i = 0; i < BS_MAX; i++) if (g_bs[i].used) { closesocket(g_bs[i].fd); g_bs[i].used = 0; g_bs[i].ident = 0; g_bs[i].fd = -1; }
     g_bseq = g_bnext = 0;
     memset(g_rused, 0, sizeof g_rused);
-    g_xbulk = 0; g_bs_want = 0;
+    g_xbulk = 0; g_bs_want = 0; g_streams_live = 0;
 }
 
 static int bulk_ring_ok(void)
