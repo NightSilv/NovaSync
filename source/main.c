@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.4 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.5 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.4"
+#define APP_VER        "v1.5"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -110,10 +110,10 @@ static int      g_running = 1;
 static int      g_port = DEFAULT_PORT;
 static int      g_upnp_on = 1;
 /* v1.1 (se pueden cambiar en config.txt: streams=, netmem=, sockbuf=) */
-static int      g_streams_cfg = 2;         /* conexiones de datos extra (0 = solo la principal, como v1.0.2) */
+static int      g_streams_cfg = 0;         /* conexiones de datos extra por TCP: 0 (v1.5: con 2 o mas la PS3 se quedaba sin memoria de red, error 105) */
 static int      g_netmem_kb = 8192;        /* memoria de red de la PS3 (la normal es 128 KB: ahi se atoraba) */
 static int      g_streams_live;            /* v1.4: ya hay conexiones de datos abiertas en esta sesion */
-static int      g_sockbuf_kb = 256;        /* buffer de cada socket (v1.3: 256 KB; con 128 KB el tope era ~670 KB/s por el RTT de ~190 ms) */
+static int      g_sockbuf_kb = 128;        /* buffer de cada socket (v1.3: 256 KB; con 128 KB el tope era ~670 KB/s por el RTT de ~190 ms) */
 static char     g_cfg_public_ip[32];
 static char     g_last_code[16];
 
@@ -317,12 +317,7 @@ static void cfg_load(void)
     FILE *f;
     snprintf(path, sizeof path, "%s/config.txt", g_dir);
     f = lfopen(path, "r");
-    if (!f) {
-        snprintf(path, sizeof path, "%s/nova_safe.txt", g_dir);
-        f = lfopen(path, "r");
-        if (f) { fclose(f); g_streams_cfg = 0; logf_("MODO SEGURO: nova_safe.txt existe -> una sola conexion"); }
-        return;
-    }
+    if (!f) return;
     while (fgets(line, sizeof line, f)) {
         char *v = strchr(line, '='), *e;
         if (line[0] == '#' || !v) continue;
@@ -337,10 +332,6 @@ static void cfg_load(void)
         else if (!strcmp(line, "sockbuf")) { /* v1.3: se ignora (el config.txt viejo traia sockbuf=128) */ }
     }
     fclose(f);
-    /* v1.4: si una sesion anterior con conexiones de datos se cayo por error de red, queda nova_safe.txt y se usa una sola conexion */
-    snprintf(path, sizeof path, "%s/nova_safe.txt", g_dir);
-    f = lfopen(path, "r");
-    if (f) { fclose(f); g_streams_cfg = 0; logf_("MODO SEGURO: nova_safe.txt existe -> una sola conexion (borra ese archivo para volver a usar 2 conexiones de datos)"); }
     logf_("config.txt: puerto=%d upnp=%d public_ip=%s streams=%d netmem=%d KB sockbuf=%d KB", g_port, g_upnp_on, g_cfg_public_ip,
           g_streams_cfg, g_netmem_kb, g_sockbuf_kb);
 }
@@ -2760,7 +2751,7 @@ static char     g_ubuf[UPNP_BUF];
 static uint32_t g_ctl_ip;
 static int      g_ctl_port;
 static char     g_ctl_path[160], g_ctl_svc[96];
-static int      g_upnp_added, g_upnp_port;
+static int      g_upnp_added, g_upnp_port, g_upnp_udp_added;
 
 #define IP4(ip) (unsigned)((ip) >> 24), (unsigned)(((ip) >> 16) & 255), (unsigned)(((ip) >> 8) & 255), (unsigned)((ip) & 255)
 
@@ -2973,12 +2964,34 @@ static void upnp_open(int port, Upnp *u)
                     x_tag(g_ubuf, "NewInternalClient", value, sizeof value) && !strcmp(value, ip);
     }
     logf_("upnp: AddPortMapping TCP %d -> %s: http=%d error=%d abierto=%d", port, ip, status, u->error, u->opened);
+    /* v1.5: el mismo numero de puerto tambien en UDP (para la conexion rapida) */
+    lease = 7200;
+    for (;;) {
+        snprintf(args, sizeof args,
+                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>UDP</NewProtocol>"
+                 "<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled>"
+                 "<NewPortMappingDescription>NovaSync UDP</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>",
+                 port, port, ip, lease);
+        status = upnp_soap("AddPortMapping", args, &err);
+        if (err == 725 && lease != 0) { lease = 0; continue; }
+        break;
+    }
+    if (status == 200) { g_upnp_udp_added = 1; g_upnp_port = port; }
+    logf_("upnp: AddPortMapping UDP %d -> %s: http=%d error=%d", port, ip, status, err);
 }
 
 static void upnp_close(void)
 {
     char args[256];
     int err = 0;
+    if (g_upnp_udp_added) {
+        int e2 = 0;
+        g_upnp_udp_added = 0;
+        snprintf(args, sizeof args,
+                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>UDP</NewProtocol>", g_upnp_port);
+        upnp_soap("DeletePortMapping", args, &e2);
+        logf_("upnp: regla UDP del puerto %d quitada del router (error=%d)", g_upnp_port, e2);
+    }
     if (!g_upnp_added) return;
     g_upnp_added = 0;
     snprintf(args, sizeof args,
@@ -3206,14 +3219,6 @@ static void lose(const char *why)
 {
     if (!g_lost) {
         g_lost = 1; snprintf(g_lost_why, sizeof g_lost_why, "%s", why); logf_("conexion: %s", why);
-        /* v1.4: caida por error de red con conexiones de datos abiertas -> la proxima vez arranca en modo seguro (una conexion) */
-        if (g_streams_live && (!strncmp(why, "ERROR DE RED", 12) || !strncmp(why, "ERROR EN UNA CONEXI", 19) || !strncmp(why, "SE CORT", 7))) {
-            char sp[400];
-            FILE *sf;
-            snprintf(sp, sizeof sp, "%s/nova_safe.txt", g_dir);
-            sf = lfopen(sp, "w");
-            if (sf) { fputs("caida con conexiones de datos; borra este archivo para volver a usarlas\n", sf); fclose(sf); logf_("MODO SEGURO: la proxima vez se usa una sola conexion"); }
-        }
     }
 }
 
@@ -3304,6 +3309,403 @@ static int net_read(void)
 
 
 /* ------------------------------------------------------------------ */
+/* v1.5: UDP rapido                                                     */
+/* Con ~190 ms de ping a Espana, una conexion TCP de la PS3 llega a unos 630 KB/s (su ventana es chica y mas buffer agota la memoria  */
+/* de red: error 105). Aqui el archivo viaja por UDP con ventana propia (2 MB en la memoria de la app, no en la de red): paquetes     */
+/* numerados, el que recibe avisa cuales llegaron (ACK + mapa de bits), el que envia repite lo perdido y ajusta la velocidad sola     */
+/* (sube mientras no se pierde nada, baja al perder). Es un canal ordenado y fiable, asi que se usa como una "conexion de datos" mas  */
+/* del sistema M_BULK de la v1.1. Todo lo demas (ofertas, respuestas, cancelar, PING) sigue por la conexion TCP principal.           */
+/* Si el UDP no conecta (router sin UPnP para UDP, amigo con version vieja...) se sigue por TCP igual que la v1.2.                    */
+/* ------------------------------------------------------------------ */
+#define RU_MTU        1200
+#define RU_WIN        2048                       /* paquetes (potencia de 2): 2,4 MB en vuelo como maximo */
+#define RU_MASK       (RU_WIN - 1)
+#define RU_BMAP       256                        /* bytes del mapa de recibidos en cada ACK (2048 paquetes = toda la ventana) */
+#define RU_RATE_MIN   (100.0 * 1024.0)
+#define RU_RATE_MAX   (10.0 * 1024.0 * 1024.0)
+#define RU_RATE_START (400.0 * 1024.0)
+enum { RP_HELLO = 1, RP_HACK, RP_DATA, RP_ACK, RP_PING, RP_PONG };
+
+typedef struct { uint16_t len; uint8_t acked, sent; uint32_t ts; } RuSlot;
+
+static struct {
+    int      fd, open, state;          /* state: 0 apagado, 1 conectando (cliente) / esperando (host), 2 enlazado, 3 fallo */
+    int      host, usable, dead;
+    uint32_t sid;
+    struct sockaddr_in peer;
+    int      have_peer;
+    uint32_t t_begin, t_rx, t_hello, t_ping;
+    double   srtt, rttvar;             /* ms */
+    int      rtt_n;
+    uint8_t *sd, *rd;                  /* datos de envio / de recibo: RU_WIN paquetes de RU_MTU */
+    RuSlot  *ss;
+    uint16_t *rlen;
+    uint8_t *rhave;
+    uint32_t una, nxt, wr, hi;         /* envio: primero sin confirmar / siguiente a mandar por 1a vez / siguiente a llenar / mayor confirmado */
+    uint32_t limit;                    /* el otro lado acepta hasta aqui (exclusivo) */
+    double   rate, tokens;             /* bytes/s y fichas */
+    uint32_t t_tok, t_loss, t_win, t_rto;
+    uint32_t win_sent, win_lost;       /* paquetes mandados / repetidos en la ventana de medida (~1 RTT) */
+    int      inc_ok;                   /* 1 = puede subir la velocidad (poca perdida y sin cola) */
+    double   min_rtt;
+    int      ss_mode;                  /* 1 = subiendo rapido (aun no hubo perdida) */
+    uint32_t rcv_nxt, rd_seq, rd_off, echo_ts, ack_n, t_ack, adv_limit;
+    uint32_t st_sent, st_retx, st_rto, st_drop, st_ooo, st_serr;
+} g_ru;
+
+#ifdef NOVA_HOST
+/* pruebas de PC: latencia, perdida y cuello de botella simulados (NOVA_UDP_DELAY ms, NOVA_UDP_LOSS %, NOVA_UDP_BPS bytes/s, NOVA_UDP_BLOCK, NOVA_UDP_CUT ms) */
+typedef struct { uint32_t rel; int n; uint8_t b[RU_MTU + 96]; } RuSim;
+static RuSim   g_rs[4096];
+static int     g_rs_h, g_rs_t;
+static double  g_rs_busy;
+static uint32_t g_rs_t0;
+static void ru_sim_flush(int force_all)
+{
+    while (g_rs_h != g_rs_t && (force_all || (int32_t)(now_ms() - g_rs[g_rs_h].rel) >= 0)) {
+        if (g_ru.open && g_ru.have_peer) sendto(g_ru.fd, (const char *)g_rs[g_rs_h].b, (size_t)g_rs[g_rs_h].n, 0, (struct sockaddr *)&g_ru.peer, sizeof g_ru.peer);
+        g_rs_h = (g_rs_h + 1) & 4095;
+    }
+}
+static int ru_sim_send(const uint8_t *p, size_t n)    /* 1 = lo tomo el simulador */
+{
+    const char *e;
+    double delay = (e = getenv("NOVA_UDP_DELAY")) ? atof(e) : 0, loss = (e = getenv("NOVA_UDP_LOSS")) ? atof(e) : 0, bps = (e = getenv("NOVA_UDP_BPS")) ? atof(e) : 0;
+    uint32_t t = now_ms();
+    double start = (double)t, rel;
+    if (!getenv("NOVA_UDP_DELAY") && !getenv("NOVA_UDP_LOSS") && !getenv("NOVA_UDP_BPS") && !getenv("NOVA_UDP_BLOCK") && !getenv("NOVA_UDP_CUT")) return 0;
+    if (!g_rs_t0) g_rs_t0 = t;
+    if (getenv("NOVA_UDP_BLOCK")) return 1;
+    if (getenv("NOVA_UDP_CUT") && (int)(t - g_rs_t0) > atoi(getenv("NOVA_UDP_CUT"))) return 1;
+    if (loss > 0 && (double)(rand() % 10000) < loss * 100.0) return 1;
+    if (bps > 0) {
+        if (g_rs_busy > start) start = g_rs_busy;
+        if (start - (double)t > 120.0) return 1;                   /* cola del cuello de botella llena: se pierde */
+        g_rs_busy = start + (double)n * 1000.0 / bps;
+        rel = g_rs_busy + delay;
+    } else rel = (double)t + delay;
+    if (((g_rs_t + 1) & 4095) == g_rs_h) return 1;
+    g_rs[g_rs_t].rel = (uint32_t)rel; g_rs[g_rs_t].n = (int)n; memcpy(g_rs[g_rs_t].b, p, n);
+    g_rs_t = (g_rs_t + 1) & 4095;
+    return 1;
+}
+#endif
+
+static int ru_raw(const uint8_t *p, size_t n)       /* 1 = salio */
+{
+    int r;
+    if (!g_ru.open || !g_ru.have_peer) return 0;
+#ifdef NOVA_HOST
+    if (ru_sim_send(p, n)) return 1;
+#endif
+    r = (int)sendto(g_ru.fd, (const char *)p, n, 0, (struct sockaddr *)&g_ru.peer, sizeof g_ru.peer);
+    if (r < 0) { g_ru.st_serr++; return 0; }
+    return 1;
+}
+
+static void ru_hdr(uint8_t *h, int type, int flags, int len, uint32_t a, uint32_t ts)
+{
+    h[0] = (uint8_t)type; h[1] = (uint8_t)flags; h[2] = (uint8_t)(len >> 8); h[3] = (uint8_t)len;
+    put32(h + 4, a); put32(h + 8, ts); put32(h + 12, g_ru.sid);
+}
+
+static void ru_ctl(int type, uint32_t a, uint32_t ts)
+{
+    uint8_t pk[16];
+    ru_hdr(pk, type, 0, 0, a, ts);
+    ru_raw(pk, 16);
+}
+
+static void ru_rtt(uint32_t ts)
+{
+    double r = (double)(uint32_t)(now_ms() - ts);
+    if (r > 10000.0) return;
+    if (r < 1.0) r = 1.0;
+    if (g_ru.rtt_n == 0) { g_ru.srtt = r; g_ru.rttvar = r / 2.0; }
+    else {
+        double d = g_ru.srtt - r;
+        if (d < 0) d = -d;
+        g_ru.rttvar = g_ru.rttvar * 0.75 + d * 0.25;
+        g_ru.srtt = g_ru.srtt * 0.875 + r * 0.125;
+    }
+    g_ru.rtt_n++;
+    if (g_ru.min_rtt <= 0 || r < g_ru.min_rtt) g_ru.min_rtt = r;
+    if (g_ru.state == 2) g_ru.usable = 1;
+}
+
+static void ru_end(void)
+{
+    if (g_ru.open) closesocket(g_ru.fd);
+    free(g_ru.sd); free(g_ru.rd); free(g_ru.ss); free(g_ru.rlen); free(g_ru.rhave);
+    memset(&g_ru, 0, sizeof g_ru);
+    g_ru.fd = -1;
+}
+
+/* arranca el UDP de esta conexion: el host escucha en el mismo puerto (numero) que el TCP; el cliente manda HELLO al host */
+static void ru_begin(void)
+{
+    int sz;
+    ru_end();
+    g_ru.host = g_is_host;
+    g_ru.sd = (uint8_t *)malloc((size_t)RU_WIN * RU_MTU);
+    g_ru.rd = (uint8_t *)malloc((size_t)RU_WIN * RU_MTU);
+    g_ru.ss = (RuSlot *)calloc(RU_WIN, sizeof(RuSlot));
+    g_ru.rlen = (uint16_t *)calloc(RU_WIN, sizeof(uint16_t));
+    g_ru.rhave = (uint8_t *)calloc(RU_WIN, 1);
+    if (!g_ru.sd || !g_ru.rd || !g_ru.ss || !g_ru.rlen || !g_ru.rhave) { logf_("UDP: sin memoria, solo TCP"); ru_end(); g_ru.state = 3; return; }
+    g_ru.fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_ru.fd < 0) { logf_("UDP: no pude crear el socket (errno=%d), solo TCP", errno); ru_end(); g_ru.state = 3; return; }
+    g_ru.open = 1;
+    sz = 256 * 1024; setsockopt(g_ru.fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    sz = 128 * 1024; setsockopt(g_ru.fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    if (g_ru.host) {
+        struct sockaddr_in a;
+        sa_fill(&a, 0, g_port);
+        if (bind(g_ru.fd, (struct sockaddr *)&a, sizeof a) < 0) { logf_("UDP: bind del puerto %d fallo (errno=%d), solo TCP", g_port, errno); ru_end(); g_ru.state = 3; return; }
+    } else {
+        sa_fill(&g_ru.peer, g_peer_ip, g_port);
+        g_ru.have_peer = 1;
+        g_ru.sid = (now_ms() * 2654435761u) ^ g_peer_ip ^ 0x5A5A1234u;
+        if (!g_ru.sid) g_ru.sid = 1;
+    }
+    sock_nonblock(g_ru.fd, 1);
+    g_ru.state = 1;
+    g_ru.t_begin = g_ru.t_rx = g_ru.t_hello = g_ru.t_ping = g_ru.t_tok = g_ru.t_loss = g_ru.t_ack = g_ru.t_win = g_ru.t_rto = now_ms();
+    g_ru.inc_ok = 1;
+    g_ru.rate = RU_RATE_START; g_ru.ss_mode = 1; g_ru.tokens = 0;
+    g_ru.limit = RU_WIN; g_ru.adv_limit = RU_WIN;
+    logf_("UDP: %s, puerto %d (si no conecta, se sigue por TCP)", g_ru.host ? "esperando al cliente" : "probando la conexion rapida", g_port);
+}
+
+static void ru_send_ack(int fresh)
+{
+    uint8_t pk[16 + 4 + RU_BMAP];
+    int i;
+    uint32_t seq;
+    memset(pk + 20, 0, RU_BMAP);
+    for (i = 0; i < RU_BMAP * 8; i++) {
+        seq = g_ru.rcv_nxt + 1u + (uint32_t)i;
+        if (seq - g_ru.rd_seq < RU_WIN && g_ru.rhave[seq & RU_MASK]) pk[20 + (i >> 3)] |= (uint8_t)(1u << (i & 7));
+    }
+    ru_hdr(pk, RP_ACK, fresh, 4 + RU_BMAP, g_ru.rcv_nxt, g_ru.echo_ts);
+    put32(pk + 16, g_ru.rd_seq + RU_WIN);
+    ru_raw(pk, sizeof pk);
+    g_ru.ack_n = 0; g_ru.t_ack = now_ms(); g_ru.adv_limit = g_ru.rd_seq + RU_WIN;
+}
+
+/* quien envia: llena paquetes con lo que da la capa de arriba; devuelve cuantos bytes entraron (0 = ventana llena) */
+static size_t ru_write(const uint8_t *b, size_t len)
+{
+    size_t n = 0;
+    if (g_ru.state != 2) return 0;
+    while (n < len && (uint32_t)(g_ru.wr - g_ru.una) < RU_WIN) {
+        size_t c = len - n > RU_MTU ? RU_MTU : len - n;
+        RuSlot *s = &g_ru.ss[g_ru.wr & RU_MASK];
+        memcpy(g_ru.sd + (size_t)(g_ru.wr & RU_MASK) * RU_MTU, b + n, c);
+        s->len = (uint16_t)c; s->acked = 0; s->sent = 0; s->ts = 0;
+        g_ru.wr++; n += c;
+    }
+    return n;
+}
+
+/* quien recibe: entrega lo que ya llego en orden */
+static size_t ru_read(uint8_t *b, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && g_ru.rd_seq != g_ru.rcv_nxt) {
+        uint32_t idx = g_ru.rd_seq & RU_MASK;
+        size_t avail = g_ru.rlen[idx] - g_ru.rd_off, c = cap - n < avail ? cap - n : avail;
+        memcpy(b + n, g_ru.rd + (size_t)idx * RU_MTU + g_ru.rd_off, c);
+        n += c; g_ru.rd_off += (uint32_t)c;
+        if (g_ru.rd_off >= g_ru.rlen[idx]) { g_ru.rhave[idx] = 0; g_ru.rd_seq++; g_ru.rd_off = 0; }
+    }
+    return n;
+}
+
+static void ru_on_ack(const uint8_t *p, int len, uint32_t cum, uint32_t ts, int fresh)
+{
+    uint32_t seq, bytes = 0, limit;
+    int i;
+    if (len < 4 + RU_BMAP) return;
+    if ((uint32_t)(cum - g_ru.una) > (uint32_t)(g_ru.nxt - g_ru.una)) return;           /* confirma algo que no mande */
+    limit = get32(p);
+    if ((int32_t)(limit - g_ru.limit) > 0) g_ru.limit = limit;
+    for (seq = g_ru.una; seq != cum; seq++) {
+        RuSlot *s = &g_ru.ss[seq & RU_MASK];
+        if (!s->acked) { s->acked = 1; bytes += s->len; }
+    }
+    if (cum != g_ru.una && (int32_t)(cum - 1 - g_ru.hi) > 0) g_ru.hi = cum - 1;
+    for (i = 0; i < RU_BMAP * 8; i++) {
+        if (!(p[4 + (i >> 3)] & (1u << (i & 7)))) continue;
+        seq = cum + 1u + (uint32_t)i;
+        if ((uint32_t)(seq - g_ru.una) < (uint32_t)(g_ru.nxt - g_ru.una)) {
+            RuSlot *s = &g_ru.ss[seq & RU_MASK];
+            if (!s->acked) { s->acked = 1; bytes += s->len; }
+            if ((int32_t)(seq - g_ru.hi) > 0) g_ru.hi = seq;
+        }
+    }
+    while (g_ru.una != g_ru.nxt && g_ru.ss[g_ru.una & RU_MASK].acked) g_ru.una++;
+    if (fresh) ru_rtt(ts);
+    if (bytes && (uint32_t)(g_ru.wr - g_ru.una) > 8) {          /* solo sube si hay datos esperando */
+        double rtt = g_ru.rtt_n ? g_ru.srtt : 200.0;
+        if (rtt < 20.0) rtt = 20.0;
+        if (g_ru.inc_ok) g_ru.rate += (g_ru.ss_mode ? 1.0 : 0.12) * (double)bytes * 1000.0 / rtt;
+        if (g_ru.rate >= RU_RATE_MAX) { g_ru.rate = RU_RATE_MAX; g_ru.ss_mode = 0; }
+    }
+}
+
+static void ru_on_pkt(const uint8_t *p, int n, const struct sockaddr_in *from)
+{
+    int type, len;
+    uint32_t a, ts, sid, now = now_ms();
+    if (n < 16) return;
+    type = p[0]; len = (p[2] << 8) | p[3]; a = get32(p + 4); ts = get32(p + 8); sid = get32(p + 12);
+    if (n < 16 + len) return;
+    if (g_ru.host && !g_ru.have_peer) {
+        if (type != RP_HELLO || ntohl(from->sin_addr.s_addr) != g_peer_ip) return;
+        g_ru.peer = *from; g_ru.have_peer = 1; g_ru.sid = sid ? sid : 1;
+        logf_("UDP: HELLO del cliente (puerto %d)", (int)ntohs(from->sin_port));
+    } else if (from->sin_addr.s_addr != g_ru.peer.sin_addr.s_addr || from->sin_port != g_ru.peer.sin_port) return;
+    if (sid != g_ru.sid) return;
+    g_ru.t_rx = now;
+    switch (type) {
+    case RP_HELLO:
+        if (g_ru.host) { ru_ctl(RP_HACK, 0, ts); if (g_ru.state == 1) g_ru.state = 2; }
+        break;
+    case RP_HACK:
+        if (!g_ru.host) { if (g_ru.state == 1) { g_ru.state = 2; logf_("UDP: el host respondio"); } ru_rtt(ts); }
+        break;
+    case RP_PING:
+        ru_ctl(RP_PONG, 0, ts);
+        break;
+    case RP_PONG:
+        ru_rtt(ts);
+        break;
+    case RP_DATA: {
+        uint32_t idx;
+        int ooo;
+        if (g_ru.state == 1) g_ru.state = 2;
+        if (len == 0 || len > RU_MTU) break;
+        if (a - g_ru.rd_seq >= RU_WIN) {                                     /* repetido viejo o fuera de la ventana: solo se avisa */
+            g_ru.st_drop++;
+            g_ru.ack_n = 2; g_ru.echo_ts = ts;
+            break;
+        }
+        idx = a & RU_MASK;
+        ooo = a != g_ru.rcv_nxt;
+        if (!g_ru.rhave[idx]) {
+            memcpy(g_ru.rd + (size_t)idx * RU_MTU, p + 16, (size_t)len);
+            g_ru.rlen[idx] = (uint16_t)len; g_ru.rhave[idx] = 1;
+            while (g_ru.rcv_nxt - g_ru.rd_seq < RU_WIN && g_ru.rhave[g_ru.rcv_nxt & RU_MASK]) g_ru.rcv_nxt++;
+        }
+        if (ooo) g_ru.st_ooo++;
+        g_ru.echo_ts = ts; g_ru.ack_n++;
+        if ((ooo && (int)(now - g_ru.t_ack) >= 4) || g_ru.ack_n >= 4) ru_send_ack(1);
+        break;
+    }
+    case RP_ACK:
+        ru_on_ack(p + 16, len, a, ts, p[1] & 1);
+        break;
+    default:
+        break;
+    }
+}
+
+static void ru_send_data(uint32_t seq)
+{
+    uint8_t pk[16 + RU_MTU];
+    RuSlot *s = &g_ru.ss[seq & RU_MASK];
+    uint32_t now = now_ms();
+    ru_hdr(pk, RP_DATA, 0, s->len, seq, now);
+    memcpy(pk + 16, g_ru.sd + (size_t)(seq & RU_MASK) * RU_MTU, s->len);
+    if (!ru_raw(pk, 16u + s->len)) return;
+    s->sent = 1; s->ts = now; g_ru.tokens -= 16.0 + s->len;
+    g_ru.win_sent++;
+}
+
+/* el motor: lee, manda (con ritmo), repite lo perdido, avisa */
+static void ru_pump(void)
+{
+    uint8_t buf[RU_MTU + 128];
+    uint32_t now, seq;
+    int guard = 0, nretx = 0;
+    double rto, cap;
+    if (g_ru.state != 1 && g_ru.state != 2) return;
+#ifdef NOVA_HOST
+    ru_sim_flush(0);
+#endif
+    for (; guard < 400; guard++) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        int n = (int)recvfrom(g_ru.fd, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n <= 0) break;
+        ru_on_pkt(buf, n, &from);
+    }
+    now = now_ms();
+    if (g_ru.state == 1 && !g_ru.host) {
+        if ((int)(now - g_ru.t_hello) >= 300) { ru_ctl(RP_HELLO, 0, now); g_ru.t_hello = now; }
+        if ((int)(now - g_ru.t_begin) > 6000) { logf_("UDP: sin respuesta del host tras 6 s -> se sigue por TCP"); ru_end(); g_ru.state = 3; return; }
+    }
+    if (g_ru.state != 2) return;
+    if ((int)(now - g_ru.t_ping) >= (g_ru.rtt_n < 4 ? 400 : 1000)) { ru_ctl(RP_PING, 0, now); g_ru.t_ping = now; }
+    if (g_ru.ack_n > 0 && (int)(now - g_ru.t_ack) >= 6) ru_send_ack(1);
+    else if ((uint32_t)(g_ru.rd_seq + RU_WIN - g_ru.adv_limit) >= 256 && (int)(now - g_ru.t_ack) >= 10) ru_send_ack(0);
+    if ((int)(now - g_ru.t_rx) > 8000) { g_ru.dead = 1; return; }
+    /* fichas */
+    g_ru.tokens += g_ru.rate * (double)(now - g_ru.t_tok) / 1000.0;
+    g_ru.t_tok = now;
+    cap = g_ru.rate * 0.05;
+    if (cap < 24.0 * (RU_MTU + 16)) cap = 24.0 * (RU_MTU + 16);
+    if (g_ru.tokens > cap) g_ru.tokens = cap;
+    /* cada ~1 RTT: poca perdida y sin cola -> puede subir; mucha perdida -> baja; entre medias se mantiene (la perdida suelta de internet no es congestion) */
+    if ((int)(now - g_ru.t_win) >= (g_ru.rtt_n && g_ru.srtt > 100.0 ? (int)g_ru.srtt : 100)) {
+        g_ru.inc_ok = 1;
+        if (g_ru.win_sent >= 20) {
+            double ratio = (double)g_ru.win_lost / (double)g_ru.win_sent;
+            if (ratio > 0.10) { g_ru.rate *= ratio > 0.30 ? 0.6 : 0.8; g_ru.ss_mode = 0; g_ru.inc_ok = 0; if (g_ru.rate < RU_RATE_MIN) g_ru.rate = RU_RATE_MIN; }
+            else if (ratio > 0.02) { g_ru.inc_ok = 0; if (ratio > 0.05) g_ru.ss_mode = 0; }
+        }
+        if (g_ru.rtt_n >= 5 && g_ru.min_rtt > 0) {                  /* la cola del router crece: el ping sube */
+            if (g_ru.srtt > g_ru.min_rtt * 2.0 + 60.0) { g_ru.rate *= 0.9; g_ru.ss_mode = 0; g_ru.inc_ok = 0; if (g_ru.rate < RU_RATE_MIN) g_ru.rate = RU_RATE_MIN; }
+            else if (g_ru.srtt > g_ru.min_rtt * 1.5 + 30.0) g_ru.inc_ok = 0;
+        }
+        g_ru.win_sent = g_ru.win_lost = 0; g_ru.t_win = now;
+    }
+    rto = g_ru.rtt_n ? g_ru.srtt + 4.0 * g_ru.rttvar : 1000.0;
+    if (rto < 300.0) rto = 300.0;
+    if (rto > 3000.0) rto = 3000.0;
+    /* repetir lo perdido: 3 paquetes posteriores ya confirmados (y paso un tiempo razonable) o se agoto el tiempo */
+    for (seq = g_ru.una; seq != g_ru.nxt && nretx < 48 && g_ru.tokens > -24.0 * (RU_MTU + 16); seq++) {   /* lo repetido pasa primero, pero tambien con ritmo */
+        RuSlot *s = &g_ru.ss[seq & RU_MASK];
+        double el;
+        int fast, byrto;
+        if (s->acked) continue;
+        el = (double)(uint32_t)(now - s->ts);
+        fast = (int32_t)(g_ru.hi - seq) > 2 && el >= (g_ru.rtt_n ? g_ru.srtt * 1.1 : 200.0);
+        byrto = el >= rto;
+        if (!fast && !byrto) continue;
+        ru_send_data(seq);
+        nretx++;
+        g_ru.st_retx++;
+        if (byrto) g_ru.st_rto++;
+        g_ru.win_lost++;
+        if (byrto && !fast && (int)(now - g_ru.t_rto) > (int)(2.0 * rto)) {          /* se callo todo (nada confirma): frenar fuerte */
+            g_ru.rate *= 0.5;
+            if (g_ru.rate < RU_RATE_MIN) g_ru.rate = RU_RATE_MIN;
+            g_ru.ss_mode = 0; g_ru.inc_ok = 0; g_ru.t_rto = now;
+        }
+    }
+    /* datos nuevos */
+    while (g_ru.nxt != g_ru.wr && (int32_t)(g_ru.limit - g_ru.nxt) > 0 && g_ru.tokens >= 0) {
+        uint32_t before = g_ru.st_serr;
+        ru_send_data(g_ru.nxt);
+        if (g_ru.st_serr != before) break;                           /* sendto fallo (memoria de red): reintento en la proxima vuelta */
+        g_ru.nxt++;
+        g_ru.st_sent++;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* v1.1: conexiones de datos en paralelo                                */
 /* La PS3 deja pocos datos "en el aire" por conexion TCP; con 250 ms de latencia (Peru-Espana) eso da ~300 KB/s.   */
 /* El cliente abre N conexiones extra al host; el archivo se reparte en mensajes numerados (M_BULK) que van por     */
@@ -3319,7 +3721,7 @@ static int net_read(void)
 #define BS_PING_MS 10000
 
 typedef struct {
-    int      used, ident, fd;
+    int      used, ident, fd, udp;
     uint8_t  tx[BTXCAP];
     size_t   th, tt;
     uint8_t  rx[BRXCAP];
@@ -3333,6 +3735,8 @@ static uint8_t *g_ring;                            /* RING mensajes de (HDR + CH
 static uint8_t  g_rused[RING];
 static int      g_xbulk;                           /* este envio va por las conexiones de datos */
 static int      g_bs_want;                         /* cliente: hay que abrir las conexiones de datos */
+static int      g_ru_added;                        /* v1.5: el UDP rapido esta en la lista de conexiones de datos */
+static int      g_rx_bulk;                         /* v1.5: quien recibe: llegaron datos por la conexion rapida en esta transferencia */
 
 static int bs_again(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOBUFS || errno == EINPROGRESS; }
 
@@ -3348,7 +3752,7 @@ static BStream *bs_add(int fd, int ident)
     int i;
     for (i = 0; i < BS_MAX; i++) if (!g_bs[i].used) break;
     if (i == BS_MAX) return NULL;
-    g_bs[i].used = 1; g_bs[i].ident = ident; g_bs[i].fd = fd; g_streams_live = 1;
+    g_bs[i].used = 1; g_bs[i].ident = ident; g_bs[i].fd = fd; g_bs[i].udp = 0; g_streams_live = 1;
     g_bs[i].th = g_bs[i].tt = g_bs[i].rh = g_bs[i].rt = 0;
     g_bs[i].last_tx = now_ms();
     return &g_bs[i];
@@ -3357,7 +3761,8 @@ static BStream *bs_add(int fd, int ident)
 static void bs_close_all(void)
 {
     int i;
-    for (i = 0; i < BS_MAX; i++) if (g_bs[i].used) { closesocket(g_bs[i].fd); g_bs[i].used = 0; g_bs[i].ident = 0; g_bs[i].fd = -1; }
+    for (i = 0; i < BS_MAX; i++) if (g_bs[i].used) { if (!g_bs[i].udp) closesocket(g_bs[i].fd); g_bs[i].used = 0; g_bs[i].ident = 0; g_bs[i].fd = -1; g_bs[i].udp = 0; }
+    g_ru_added = 0;
     g_bseq = g_bnext = 0;
     memset(g_rused, 0, sizeof g_rused);
     g_xbulk = 0; g_bs_want = 0; g_streams_live = 0;
@@ -3427,6 +3832,14 @@ static int bs_flush(BStream *s)
             if (k == 2 && chunk > 3000) chunk = 3000;
         }
 #endif
+        if (s->udp) {                           /* v1.5: por el UDP rapido */
+            n = (int)ru_write(s->tx + s->th, chunk);
+            if (n <= 0) { g_dg_again++; break; }
+            s->th += (size_t)n;
+            s->last_tx = now_ms();
+            any = 1;
+            continue;
+        }
         n = (int)send(s->fd, (const char *)s->tx + s->th, chunk, 0);
         if (n < 0) {
             if (bs_again()) { g_dg_again++; break; }
@@ -3489,14 +3902,18 @@ static int bs_read(BStream *s)
             memmove(s->rx, s->rx + s->rh, s->rt - s->rh);
             s->rt -= s->rh; s->rh = 0;
         }
+        if (s->udp) {                           /* v1.5: del UDP rapido (n = 0: no hay nada nuevo) */
+            n = (int)ru_read(s->rx + s->rt, BRXCAP - s->rt);
+            if (n <= 0) break;
+        } else
         n = (int)recv(s->fd, (char *)s->rx + s->rt, BRXCAP - s->rt, 0);
-        if (n < 0) {
+        if (n < 0 && !s->udp) {
             if (bs_again()) break;
             logf_("conexion extra: recv errno=%d", errno);
             lose("ERROR EN UNA CONEXIÓN DE DATOS");
             break;
         }
-        if (n == 0) { lose("TU AMIGO CERRÓ UNA CONEXIÓN DE DATOS"); break; }
+        if (n == 0 && !s->udp) { lose("TU AMIGO CERRÓ UNA CONEXIÓN DE DATOS"); break; }
         s->rt += (size_t)n;
         g_last_rx = now_ms();
         any = 1;
@@ -3513,7 +3930,7 @@ static int bs_read(BStream *s)
                 }
                 break;
             }
-            if (h[0] == M_BULK && s->ident) bulk_deliver(get32(h + 4), h + HDR, len);
+            if (h[0] == M_BULK && s->ident) { g_rx_bulk = 1; bulk_deliver(get32(h + 4), h + HDR, len); }
             else if (h[0] == M_STREAM && !s->ident) {
                 if (get32(h + 4) != PROTO_MAGIC) { lose("ESO NO ES NOVASYNC (CONEXIÓN DE DATOS)"); break; }
                 s->ident = 1;
@@ -3610,6 +4027,12 @@ static void diag_tick(void)
               (unsigned)((g_xdone - g_dg_b) * 1000 / dt / 1024), (unsigned)g_dg_sends, (unsigned)g_dg_send_ms, (unsigned)g_dg_poll0,
               (unsigned)g_dg_write_ms, (unsigned)g_dg_net_ms, (unsigned)g_dg_draws, (unsigned)g_dg_draw_ms, g_buf_snd, g_buf_rcv,
               bs_ready(rr), (unsigned)g_dg_again, (unsigned)g_dg_skew);
+    }
+    if (g_ru_added) {
+        logf_("udp: tasa=%u KB/s rtt=%d ms | nuevos=%u repetidos=%u (por tiempo %u) fuera-de-orden=%u descartados=%u errores-send=%u | en vuelo=%u paquetes",
+              (unsigned)(g_ru.rate / 1024.0), (int)g_ru.srtt, (unsigned)g_ru.st_sent, (unsigned)g_ru.st_retx, (unsigned)g_ru.st_rto,
+              (unsigned)g_ru.st_ooo, (unsigned)g_ru.st_drop, (unsigned)g_ru.st_serr, (unsigned)(g_ru.nxt - g_ru.una));
+        g_ru.st_sent = g_ru.st_retx = g_ru.st_rto = g_ru.st_ooo = g_ru.st_drop = g_ru.st_serr = 0;
     }
     g_dg_t = t; g_dg_b = g_xdone;
     g_dg_send_ms = g_dg_poll0 = g_dg_sends = g_dg_write_ms = g_dg_draw_ms = g_dg_draws = g_dg_net_ms = 0;
@@ -3844,6 +4267,26 @@ static void receiver_fend(uint32_t idx, const uint8_t *pay, uint32_t len)
     tx_put(M_FRESULT, f->result, 0, idx, g_offer_id, NULL, 0);
 }
 
+/* v1.5: une el UDP con el sistema de conexiones de datos (se llama desde net_service) */
+static void ru_tick(void)
+{
+    ru_pump();
+    if (g_ru.state == 2 && g_ru.usable && !g_ru.dead && !g_ru_added && bulk_ring_ok()) {
+        BStream *s = bs_add(-1, 1);
+        if (s) { s->udp = 1; g_ru_added = 1; logf_("UDP: conexion rapida lista (rtt=%d ms)", (int)g_ru.srtt); }
+    }
+    if (g_ru.dead) {
+        int i;
+        logf_("UDP: se corto (8 s sin paquetes) -> lo que siga va por la conexion normal");
+        for (i = 0; i < BS_MAX; i++) if (g_bs[i].used && g_bs[i].udp) { g_bs[i].used = 0; g_bs[i].ident = 0; g_bs[i].udp = 0; }
+        g_ru_added = 0;
+        ru_end();
+        g_ru.state = 3;
+        if (g_snd == 2 || g_snd == 3) { if (g_xbulk) { g_xbulk = 0; sender_cancel(CX_USER, "SE CORTÓ LA CONEXIÓN RÁPIDA: VUELVE A ENVIAR"); } }
+        else if (g_rcv == 2 && g_rx_bulk) { g_rx_bulk = 0; receiver_cancel(CX_USER, "SE CORTÓ LA CONEXIÓN RÁPIDA: PIDE QUE VUELVAN A ENVIAR"); }
+    }
+}
+
 static void on_msg(const uint8_t *h, const uint8_t *pay, uint32_t len)
 {
     int type = h[0], a = h[1];
@@ -3933,12 +4376,14 @@ static void net_service(int budget_ms)
     if (g_net < 0) return;
     for (;;) {
         int prog = 0;
+        ru_tick();
         if (g_snd == 2) sender_fill();
         prog |= net_flush();
         prog |= bulk_flush();
         prog |= net_read();
         prog |= bulk_read();
         bulk_accept();
+        ru_tick();
         if (g_lost || g_net < 0) break;
         if ((int)(now_ms() - t0) >= budget_ms) break;
         if (!prog) sleep_ms(1);
@@ -3962,6 +4407,7 @@ static void conn_start(int fd, uint32_t ip)
     g_txh = g_txt = g_rxh = g_rxt = 0;
     bs_close_all();
     g_snd = g_rcv = 0;
+    ru_begin();                                  /* v1.5: prueba la conexion rapida (UDP) */
     g_last_rx = g_last_tx = g_hello_t = now_ms();
     tx_put(M_HELLO, g_is_host, 0, PROTO_MAGIC, PROTO_VER, NULL, 0);
     net_flush();
@@ -3977,6 +4423,7 @@ static void conn_close(int say_bye)
         g_net = -1;
     }
     bs_close_all();
+    ru_end();
     if (g_lfd >= 0) { closesocket(g_lfd); g_lfd = -1; }
     xfer_close_file(g_rcv == 2);
     g_snd = g_rcv = 0;
@@ -4241,6 +4688,7 @@ static void draw_xfer(void)
         snprintf(l, sizeof l, "Destino: %s", t);
         hr_text(190, 560, l, FS_S, HC_MUTE, 2);
     } else hr_text(190, 560, "Se copia: tus archivos se quedan donde están.", FS_S, HC_MUTE, 2);
+    if (g_ru_added) hr_text(1090 - hr_tw("Conexión rápida (UDP)", FS_S), 560, "Conexión rápida (UDP)", FS_S, HC_GREEN, 2);
     if (g_confirm) {
         hr_rect(330, 300, 950, 470, 0xFF0A0C24u, 250);
         hr_frame_rect(330, 300, 950, 470, 3, HC_RED);
@@ -4533,6 +4981,7 @@ static void offer_accept_final(void)
     for (i = 0; i < g_xn && g_xf[i].skip; i++) {}
     g_xidx = i < g_xn ? i : 0;
     xfer_reset_speed();
+    g_rx_bulk = 0;
     if (tx_put(M_ANSWER, ANS_ACCEPT, 0, g_offer_id, 0, act, (size_t)g_xn)) {
         g_rcv = 2;
         logf_("oferta %08x aceptada -> %s (%llu bytes, modo conflicto %d)", (unsigned)g_offer_id, g_rdest, (unsigned long long)need, g_conflict_mode);
