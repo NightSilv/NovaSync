@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.6"
+#define APP_VER        "v1.7"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -3071,6 +3071,26 @@ static int places_dest(Place *pl)
     return n;
 }
 
+/* v1.7: destinos cuando lo que llega son caratulas (.png): Recibidos, la carpeta covers de cada emulador y "Otra carpeta..." */
+static int places_dest_cov(Place *pl)
+{
+    int n = 0, i;
+    memset(pl, 0, sizeof(Place) * 10);
+    snprintf(pl[n].label, sizeof pl[n].label, "Recibidos (NovaSync)");
+    recv_dir(pl[n].path, sizeof pl[n].path); pl[n].ok = 1; n++;
+    for (i = 0; i < 5; i++) {
+        char usr[160];
+        snprintf(usr, sizeof usr, "/dev_hdd0/game/%s/USRDIR", k_emus[i].appid);
+        snprintf(pl[n].label, sizeof pl[n].label, "Carátulas de %s", k_emus[i].label + (strncmp(k_emus[i].label, "ROMs de ", 8) ? 0 : 8));
+        snprintf(pl[n].path, sizeof pl[n].path, "%s/covers", usr);
+        pl[n].ok = fs_isdir(usr);
+        n++;
+    }
+    snprintf(pl[n].label, sizeof pl[n].label, "Otra carpeta...");
+    pl[n].ok = 1; pl[n].other = 1; n++;
+    return n;
+}
+
 /* raiz del explorador: disco duro, USB conectados y accesos rapidos que existan */
 static int places_root(Place *pl, int cap)
 {
@@ -4008,6 +4028,80 @@ static char     g_last_dest[PATH_CAP];
 static int      g_conflict_mode;    /* 0 reemplazar, 1 renombrar, 2 omitir */
 static uint8_t  g_iobuf[CHUNK];
 
+/* ------------------------------------------------------------------ */
+/* v1.7: CARATULAS. Solo arma la lista de archivos a enviar (la carpeta covers de un emulador) y usa el mismo envio de     */
+/* siempre: el protocolo y el transporte NO cambian (v1.5 / v1.6 / v1.7 se pueden mezclar).                               */
+/* ------------------------------------------------------------------ */
+#define COV_MAX 1024
+static Ent  g_cents[COV_MAX];                /* PNG de la carpeta covers del emulador elegido (ordenados por nombre) */
+static int  g_ncents;
+static int  g_cov_have[5];                   /* cuantas caratulas tiene cada emulador (-1 = no instalado) */
+static int  g_cov_sent[5];                   /* cuantas se enviaron en esta sesion (para seguir con las siguientes) */
+static int  g_cov_send;                      /* 1 = el envio en curso es de caratulas */
+static int  g_cov_emu;                       /* emulador del envio en curso */
+static int  g_cov_offer;                     /* 1 = la oferta que llego son solo .png (se muestran destinos de caratulas) */
+static Mark g_cov_stash[MARK_MAX];           /* las marcas del explorador mientras se envian caratulas */
+static int  g_cov_stash_n;
+
+static int cov_is_png(const char *n)
+{
+    size_t l = strlen(n);
+    return l > 4 && (n[l - 4] == '.') && (n[l - 3] | 32) == 'p' && (n[l - 2] | 32) == 'n' && (n[l - 1] | 32) == 'g';
+}
+
+static void cov_dir(int emu, char *out, size_t cap)
+{
+    snprintf(out, cap, "/dev_hdd0/game/%s/USRDIR/covers", k_emus[emu].appid);
+}
+
+/* lee los PNG de la carpeta covers del emulador a g_cents (ordenados) */
+static void cov_scan(int emu)
+{
+    char lp[PATH_CAP], rpth[PATH_CAP + 256];
+    DIR *d;
+    struct dirent *de;
+    g_ncents = 0;
+    cov_dir(emu, lp, sizeof lp);
+    rp(rpth, sizeof rpth, lp);
+    d = opendir(rpth);
+    if (!d) return;
+    while ((de = readdir(d)) != NULL && g_ncents < COV_MAX) {
+        char fp[PATH_CAP];
+        int isd = 0;
+        uint64_t sz = 0;
+        if (strlen(de->d_name) > NAME_MAX_ || !cov_is_png(de->d_name)) continue;
+        snprintf(fp, sizeof fp, "%s/%s", lp, de->d_name);
+        if (!fs_stat(fp, &isd, &sz) || isd) continue;
+        snprintf(g_cents[g_ncents].name, sizeof g_cents[g_ncents].name, "%s", de->d_name);
+        g_cents[g_ncents].is_dir = 0;
+        g_cents[g_ncents].size = sz;
+        g_ncents++;
+    }
+    closedir(d);
+    qsort(g_cents, (size_t)g_ncents, sizeof(Ent), ent_cmp);
+}
+
+/* cuenta las caratulas de los 5 emuladores */
+static void cov_counts(void)
+{
+    int i;
+    for (i = 0; i < 5; i++) {
+        char usr[160];
+        snprintf(usr, sizeof usr, "/dev_hdd0/game/%s/USRDIR", k_emus[i].appid);
+        if (!fs_isdir(usr)) { g_cov_have[i] = -1; continue; }
+        cov_scan(i);
+        g_cov_have[i] = g_ncents;
+    }
+}
+
+static void cov_end(void)                    /* devuelve las marcas del explorador */
+{
+    if (!g_cov_send) return;
+    memcpy(g_marks, g_cov_stash, sizeof(Mark) * (size_t)g_cov_stash_n);
+    g_nmarks = g_cov_stash_n;
+    g_cov_send = 0;
+}
+
 /* resultado para la pantalla final */
 static int      g_res_send;         /* 1 = fui quien envio */
 static int      g_res_cancel;       /* 0 terminado, CX_* si se cancelo; 100+ = cancelado por el amigo */
@@ -4059,7 +4153,7 @@ static void xfer_close_file(int remove_part)
 
 static int  g_scr_req = -1;                 /* pantalla a la que hay que pasar (la pone la red) */
 enum { SC_MENU, SC_HOSTWAIT, SC_CODE, SC_HELLO, SC_HUB, SC_BROWSE, SC_SENDWAIT, SC_XFER, SC_RESULT, SC_OFFER, SC_DEST, SC_PICK,
-       SC_CONFLICT, SC_MSG };
+       SC_CONFLICT, SC_COVERS, SC_MSG };
 
 static void finish(int sender, int cancel, const char *why)
 {
@@ -4188,6 +4282,8 @@ static void on_offer(uint32_t id, const uint8_t *pay, uint32_t len)
         k += 10 + nl;
     }
     g_xn = (int)n;
+    g_cov_offer = 1;
+    for (i = 0; i < n; i++) if (!cov_is_png(g_xf[i].name)) g_cov_offer = 0;
     g_offer_id = id;
     g_rcv = 1;
     if (!g_last_dest[0]) recv_dir(g_last_dest, sizeof g_last_dest);
@@ -4450,7 +4546,7 @@ static char g_room_code[16], g_room_l2[64], g_room_l3[64];
 static uint32_t g_room_col;
 static char g_offer_warn[128];
 
-static void go(int scr) { g_scr = scr; g_msel = 0; g_confirm = 0; }
+static void go(int scr) { g_scr = scr; g_msel = 0; g_confirm = 0; if (g_cov_send && (scr == SC_MENU || scr == SC_HUB)) cov_end(); }
 
 static void show_msg(const char *l1, const char *l2, uint32_t col, int next)
 {
@@ -4537,17 +4633,17 @@ static void draw_hello(void)
 
 static void draw_hub(void)
 {
-    static const char *rows[2] = { "ENVIAR ARCHIVOS", "DESCONECTAR" };
+    static const char *rows[3] = { "ENVIAR ARCHIVOS", "ENVIAR CARÁTULAS", "DESCONECTAR" };
     static const HHint hh[1] = { { "X", "ELEGIR", HC_BX } };
     char l[96];
     hr_head("Conectados");
     hr_panel(300, 200, 980, 600);
     snprintf(l, sizeof l, "Tu amigo: %u.%u.%u.%u", IP4(g_peer_ip));
     hr_textc(640, 252, l, FS_M, HC_GREEN);
-    draw_menu_rows(rows, 2, g_msel, 330, 290, 620);
-    hr_textc(640, 470, "Para RECIBIR no tienes que hacer nada:", FS_S, HC_DIM);
-    hr_textc(640, 502, "cuando tu amigo te envíe algo, aparecerá un aviso", FS_S, HC_DIM);
-    hr_textc(640, 534, "y elegirás dónde guardarlo antes de aceptar.", FS_S, HC_DIM);
+    draw_menu_rows(rows, 3, g_msel, 330, 280, 620);
+    hr_textc(640, 510, "Para RECIBIR no tienes que hacer nada:", FS_S, HC_DIM);
+    hr_textc(640, 542, "cuando tu amigo te envíe algo, aparecerá un aviso", FS_S, HC_DIM);
+    hr_textc(640, 574, "y elegirás dónde guardarlo antes de aceptar.", FS_S, HC_DIM);
     hr_hints(hh, 1);
 }
 
@@ -4745,6 +4841,29 @@ static void draw_result(void)
     hr_hints(hh, 1);
 }
 
+static void draw_covers(void)
+{
+    static const HHint hh[2] = { { "X", "ENVIAR", HC_BX }, { "O", "VOLVER", HC_BO } };
+    int i;
+    char l[96];
+    hr_head("Carátulas");
+    hr_panel(230, 190, 1050, 600);
+    for (i = 0; i < 5; i++) {
+        const char *nm = k_emus[i].label + (strncmp(k_emus[i].label, "ROMs de ", 8) ? 0 : 8);
+        int have = g_cov_have[i], left = have - g_cov_sent[i];
+        const char *r;
+        if (have < 0) r = "no instalado";
+        else if (have == 0) r = "sin carátulas";
+        else if (g_cov_sent[i] > 0 && left > 0) { snprintf(l, sizeof l, "%d por enviar", left); r = l; }
+        else if (g_cov_sent[i] > 0) r = "enviadas";
+        else { snprintf(l, sizeof l, "%d carátula%s", have, have == 1 ? "" : "s"); r = l; }
+        hr_row(250, 210 + i * 62, 780, 50, nm, r, i == g_msel, have <= 0);
+    }
+    hr_textc(640, 548, "Se envían todas las carátulas del emulador que elijas.", FS_S, HC_DIM);
+    hr_textc(640, 578, "Tu amigo elige en qué carpeta guardarlas al aceptar.", FS_S, HC_DIM);
+    hr_hints(hh, 2);
+}
+
 static void draw_offer(void)
 {
     static const HHint hh[2] = { { "X", "ELEGIR", HC_BX }, { "O", "RECHAZAR", HC_BO } };
@@ -4776,6 +4895,7 @@ static void draw_offer(void)
     hr_row(180, y + 128, 450, 50, "ACEPTAR", NULL, g_osel == 1, 0);
     hr_row(650, y + 128, 450, 50, "RECHAZAR", NULL, g_osel == 2, 0);
     if (g_offer_warn[0]) hr_textc(640, 628, g_offer_warn, FS_S, HC_RED);
+    else if (g_cov_offer) hr_textc(640, 620, "Son carátulas: en CAMBIAR DESTINO elige la carpeta del emulador", FS_S, HC_CYAN);
     hr_hints(hh, 2);
 }
 
@@ -4836,6 +4956,7 @@ static void draw(void)
     case SC_OFFER:    draw_offer(); break;
     case SC_DEST:     draw_dest(); break;
     case SC_CONFLICT: draw_conflict(); break;
+    case SC_COVERS:   draw_covers(); break;
     default:          draw_msg(); break;
     }
 }
@@ -5069,10 +5190,36 @@ static void handle(uint32_t e)
         if (e & UI_CANCEL) { conn_close(1); go(SC_MENU); }
         break;
     case SC_HUB:
-        list_move(e, &g_msel, 2, 0);
+        list_move(e, &g_msel, 3, 0);
         if (e & UI_OK) {
             if (g_msel == 0) { if (!g_cwd[0]) browse_load("", NULL); else browse_load(g_cwd, NULL); go(SC_BROWSE); }
+            else if (g_msel == 1) { cov_counts(); go(SC_COVERS); }
             else { conn_close(1); go(SC_MENU); }
+        }
+        break;
+    case SC_COVERS:
+        list_move(e, &g_msel, 5, 0);
+        if (e & UI_CANCEL) { go(SC_HUB); g_msel = 1; }
+        else if (e & UI_OK) {
+            int emu = g_msel, i, n = 0;
+            if (g_cov_have[emu] > 0 && g_cov_have[emu] > g_cov_sent[emu]) {
+                char lp[PATH_CAP], fp[PATH_CAP];
+                cov_scan(emu);
+                cov_dir(emu, lp, sizeof lp);
+                memcpy(g_cov_stash, g_marks, sizeof(Mark) * (size_t)g_nmarks);
+                g_cov_stash_n = g_nmarks;
+                g_nmarks = 0;
+                for (i = g_cov_sent[emu]; i < g_ncents && n < MARK_MAX; i++, n++) {
+                    snprintf(fp, sizeof fp, "%s/%s", lp, g_cents[i].name);
+                    snprintf(g_marks[g_nmarks].path, sizeof g_marks[g_nmarks].path, "%s", fp);
+                    g_marks[g_nmarks].size = g_cents[i].size;
+                    g_nmarks++;
+                }
+                g_cov_send = 1; g_cov_emu = emu;
+                send_offer();
+                if (g_snd == 1) { logf_("caratulas: envio de %s (%d desde la %d)", k_emus[emu].appid, g_nmarks, g_cov_sent[emu] + 1); go(SC_SENDWAIT); }
+                else { cov_end(); show_msg("NO SE PUDO ENVIAR", "No encontré las carátulas", HC_RED, SC_COVERS); }
+            }
         }
         break;
     case SC_BROWSE:
@@ -5110,7 +5257,10 @@ static void handle(uint32_t e)
         break;
     }
     case SC_SENDWAIT:
-        if (e & UI_CANCEL) { tx_put(M_CANCEL, CX_USER, 0, g_offer_id, 0, NULL, 0); g_snd = 0; go(SC_BROWSE); }
+        if (e & UI_CANCEL) {
+            tx_put(M_CANCEL, CX_USER, 0, g_offer_id, 0, NULL, 0); g_snd = 0;
+            if (g_cov_send) { cov_end(); cov_counts(); go(SC_COVERS); g_msel = g_cov_emu; } else go(SC_BROWSE);
+        }
         break;
     case SC_XFER:
         if (g_confirm) {
@@ -5123,7 +5273,13 @@ static void handle(uint32_t e)
         break;
     case SC_RESULT:
         if (e & (UI_OK | UI_CANCEL)) {
-            if (g_res_send) {
+            if (g_res_send && g_cov_send) {                    /* v1.7: termino un envio de caratulas */
+                int i, ok = 0, em = g_cov_emu;
+                for (i = 0; i < g_xn; i++) if (g_xf[i].result == FR_OK) ok++;
+                if (ok == g_xn) g_cov_sent[em] += ok;          /* solo si salieron todas se sigue con las siguientes */
+                cov_end(); cov_counts();
+                go(SC_COVERS); g_msel = em;
+            } else if (g_res_send) {
                 int i;
                 for (i = 0; i < g_xn; i++) if (g_xf[i].result == FR_OK) { int k = mark_find(g_xf[i].path); if (k >= 0) g_marks[k] = g_marks[--g_nmarks]; }
                 go(SC_BROWSE);
@@ -5137,7 +5293,7 @@ static void handle(uint32_t e)
         if (e & UI_RIGHT) { if (g_osel == 1) g_osel = 2; }
         if (e & UI_CANCEL) offer_reject();
         else if (e & UI_OK) {
-            if (g_osel == 0) { g_ndpl = places_dest(g_dpl); g_dsel = 0; go(SC_DEST); }
+            if (g_osel == 0) { g_ndpl = g_cov_offer ? places_dest_cov(g_dpl) : places_dest(g_dpl); g_dsel = 0; go(SC_DEST); }
             else if (g_osel == 1) offer_accept();
             else offer_reject();
         }
@@ -5179,6 +5335,7 @@ static int ui_script_cond(char c)
     case 'M': return g_scr == SC_MENU;
     case 'G': return g_scr == SC_MSG;
     case 'B': return g_scr == SC_BROWSE;
+    case 'V': return g_scr == SC_COVERS;              /* pantalla de caratulas */
     case 'Z': sleep_ms(500); return 1;                /* pausa de medio segundo */
     default:  return 1;
     }
