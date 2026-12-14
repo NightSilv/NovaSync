@@ -1,5 +1,5 @@
 /*
- * NovaSync v1.5 - copia archivos entre 2 PS3 por internet (PSL1GHT)
+ * NovaSync v1.6 - copia archivos entre 2 PS3 por internet (PSL1GHT)
  *
  *   - Conexion directa host <-> cliente por TCP, sin servidor (la red sale de NesNet v2.0:
  *     codigo de sala de 10 digitos = IP publica del host, UPnP para abrir el puerto, ipify para la IP).
@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.5"
+#define APP_VER        "v1.6"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -3039,25 +3039,26 @@ static void code_pretty(const char *code, char *out)
 /* ------------------------------------------------------------------ */
 typedef struct { char label[96]; char path[PATH_CAP]; int ok; int other; } Place;
 
-static const struct { const char *label; const char *appid; } k_emus[4] = {
+static const struct { const char *label; const char *appid; } k_emus[5] = {
     { "ROMs de NesNet",         "NESN00001" },
     { "ROMs de SilverSky",      "SILV00001" },
     { "ROMs de Katari",         "KATA00001" },
+    { "ROMs de MegaGenesis",    "MEGA00001" },
     { "ROMs de Arcade Station", "ARCA00001" },
 };
 
 static void recv_dir(char *out, size_t cap) { snprintf(out, cap, "%s/recibidos", g_dir); }
 
-/* destinos para quien recibe: Recibidos, Packages, los 4 emuladores y "Otra carpeta..." */
+/* destinos para quien recibe: Recibidos, Packages, los 5 emuladores y "Otra carpeta..." */
 static int places_dest(Place *pl)
 {
     int n = 0, i;
-    memset(pl, 0, sizeof(Place) * 8);
+    memset(pl, 0, sizeof(Place) * 10);
     snprintf(pl[n].label, sizeof pl[n].label, "Recibidos (NovaSync)");
     recv_dir(pl[n].path, sizeof pl[n].path); pl[n].ok = 1; n++;
     snprintf(pl[n].label, sizeof pl[n].label, "Packages (instalar desde el XMB)");
     snprintf(pl[n].path, sizeof pl[n].path, "/dev_hdd0/packages"); pl[n].ok = 1; n++;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         char usr[160];
         snprintf(usr, sizeof usr, "/dev_hdd0/game/%s/USRDIR", k_emus[i].appid);
         snprintf(pl[n].label, sizeof pl[n].label, "%s", k_emus[i].label);
@@ -3074,7 +3075,7 @@ static int places_dest(Place *pl)
 static int places_root(Place *pl, int cap)
 {
     int n = 0, k;
-    Place d[8];
+    Place d[10];
     int nd = places_dest(d);
     snprintf(pl[n].label, sizeof pl[n].label, "Disco duro (dev_hdd0)");
     snprintf(pl[n].path, sizeof pl[n].path, "/dev_hdd0"); pl[n].ok = 1; pl[n].other = 0; n++;
@@ -4438,7 +4439,7 @@ static void conn_close(int say_bye)
 static int  g_msel;                          /* fila elegida en menus */
 static int  g_osel = 1;                      /* pantalla de oferta: 0 destino, 1 aceptar, 2 rechazar */
 static int  g_dsel;                          /* lista de destinos */
-static Place g_dpl[8];
+static Place g_dpl[10];
 static int  g_ndpl;
 static int  g_confirm;                       /* 1 = preguntando si cancela la transferencia */
 static char g_msg1[96], g_msg2[128];
@@ -4781,12 +4782,12 @@ static void draw_offer(void)
 static void draw_dest(void)
 {
     static const HHint hh[2] = { { "X", "ELEGIR", HC_BX }, { "O", "VOLVER", HC_BO } };
-    int i;
+    int i, pitch = g_ndpl > 7 ? 52 : 60, rh = g_ndpl > 7 ? 44 : 50;     /* v1.6: con 5 emuladores son 8 filas */
     hr_head("¿Dónde lo guardas?");
-    hr_panel(230, 190, 1050, 190 + g_ndpl * 60 + 30);
+    hr_panel(230, 190, 1050, 190 + g_ndpl * pitch + 30);
     for (i = 0; i < g_ndpl; i++) {
         const char *r = !g_dpl[i].ok ? "no instalado" : (!strcmp(g_dpl[i].path, g_rdest) ? "actual" : NULL);
-        hr_row(250, 205 + i * 60, 780, 50, g_dpl[i].label, r, i == g_dsel, !g_dpl[i].ok);
+        hr_row(250, 205 + i * pitch, 780, rh, g_dpl[i].label, r, i == g_dsel, !g_dpl[i].ok);
     }
     hr_hints(hh, 2);
 }
