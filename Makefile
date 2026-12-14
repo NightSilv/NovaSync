@@ -17,7 +17,10 @@ LIBS     = -lrsx -lgcm_sys -lio -lsysutil -lnetctl -lnet -lsysfs -lsysmodule -lr
 
 BUILDDIR = build
 
-# Sin icono propio por ahora: PSL1GHT pone su icono generico
+# Icono del XMB: ICON0.PNG (320x176) en la raiz del repo (sin el, PSL1GHT pone su icono generico)
+ifneq ($(wildcard $(CURDIR)/ICON0.PNG),)
+ICON0    = $(CURDIR)/ICON0.PNG
+endif
 
 include $(PSL1GHT)/ppu_rules
 
