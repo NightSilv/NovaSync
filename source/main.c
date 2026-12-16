@@ -62,7 +62,7 @@ int closesocket(int s);      /* definida en libnet, pero sin prototipo en las ca
 /* ------------------------------------------------------------------ */
 /* Constantes                                                          */
 /* ------------------------------------------------------------------ */
-#define APP_VER        "v1.7"
+#define APP_VER        "v1.7.1"
 #define PROTO_MAGIC    0x4E4F5641u          /* "NOVA" */
 #define PROTO_VER      1
 #define DEFAULT_PORT   7790                 /* distinto de NesNet (7777), Katari (7779) y los otros emuladores */
@@ -2396,12 +2396,18 @@ static void hr_blit(uint32_t *base, int dw, int dh)
 
 static void present(void)
 {
+    static unsigned pn, last_beat;
     if (!g_first) {
         int guard = 0;
         while (gcmGetFlipStatus() != 0 && guard++ < 15000) usleep(200);
     }
+    pn++;
+    if (pn <= 3) logf_("diag: cuadro %u: copio a buffer %u (%ux%u)", pn, (unsigned)g_cur, (unsigned)g_dw, (unsigned)g_dh);
     hr_blit((uint32_t *)g_cbuf[g_cur], (int)g_dw, (int)g_dh);
+    if (pn <= 3) logf_("diag: cuadro %u: copiado, voy a mostrarlo", pn);
     gpu_flip();
+    if (pn <= 3) logf_("diag: cuadro %u: flip enviado", pn);
+    if (now_ms() - last_beat >= 5000) { last_beat = now_ms(); logf_("diag: latido, %u cuadros mostrados", pn); }
 }
 
 static void sysutil_cb(u64 status, u64 param, void *usrdata)
@@ -5377,8 +5383,11 @@ static void app_prepare(const char *argv0)
 static int app_main(void)
 {
     uint32_t last_draw = 0;
+    logf_("diag: arranque, preparando fuente y fondo");
     hr_init();
+    logf_("diag: fuente y fondo listos");
     ui_prime();
+    logf_("diag: entrando al bucle principal");
     while (g_running) {
         uint32_t e, t;
         int busy;
